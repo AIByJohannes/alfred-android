@@ -582,6 +582,17 @@ class HomeFragment : Fragment() {
             }
         }
 
+        homeViewModel.saveError.observe(viewLifecycleOwner) { detail ->
+            if (!detail.isNullOrBlank()) {
+                Snackbar.make(
+                    binding.root,
+                    getString(R.string.chat_save_failed, detail),
+                    Snackbar.LENGTH_LONG
+                ).show()
+                homeViewModel.consumeSaveError()
+            }
+        }
+
         homeViewModel.ttsAudioFile.observe(viewLifecycleOwner) { file ->
             if (file != null && isInVoiceMode) {
                 playTtsFile(file)

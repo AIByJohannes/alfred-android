@@ -87,7 +87,14 @@ data class UiUserQuestion(
     val customText: String = ""
 )
 
-class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatcher = Dispatchers.Default) : ViewModel() {
+class HomeViewModel internal constructor(
+    private val messagePreparationDispatcher: CoroutineDispatcher,
+    private val saveDispatcher: CoroutineDispatcher
+) : ViewModel() {
+    constructor() : this(Dispatchers.Default, Dispatchers.IO)
+
+    internal constructor(dispatcher: CoroutineDispatcher) : this(dispatcher, dispatcher)
+
     companion object {
         private const val STREAM_FLUSH_INTERVAL_MS = 60L
         private const val STREAM_FLUSH_CHAR_THRESHOLD = 24
@@ -103,6 +110,8 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
     private var nextTurnMaxPasses: Int? = null
     private val navigationMutex = Mutex()
     private val navigationJobs = mutableSetOf<Job>()
+    private val saveMutex = Mutex()
+    private val pendingSaveJobs = mutableListOf<Job>()
     private var reconciliationJob: Job? = null
 
     private var nextUserQuestionId = 1L
@@ -145,6 +154,9 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
 
     private val _storageError = MutableLiveData<String?>(null)
     val storageError: LiveData<String?> = _storageError
+
+    private val _saveError = MutableLiveData<String?>(null)
+    val saveError: LiveData<String?> = _saveError
 
     private val _voiceModeState = MutableLiveData(VoiceModeState.IDLE)
     val voiceModeState: LiveData<VoiceModeState> = _voiceModeState
@@ -220,8 +232,10 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
         replacingHistory = true
         conversationReady = false
         val obsoleteJobs = navigationJobs.toList() +
+            pendingSaveJobs.toList() +
             listOfNotNull(reconciliationJob, conversationsJob, chatJob)
         navigationJobs.clear()
+        pendingSaveJobs.clear()
         obsoleteJobs.forEach { it.cancel() }
         conversationsJob = null
         chatJob = null
@@ -239,6 +253,7 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
         _workspaces.value = emptyList()
         _deletingConversationIds.value = emptySet()
         _storageError.value = null
+        _saveError.value = null
         _isLoading.value = false
         _isConversationListLoading.value = true
         this.apiKeyStore = apiKeyStore
@@ -293,6 +308,10 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
 
     fun consumeStorageError() {
         _storageError.value = null
+    }
+
+    fun consumeSaveError() {
+        _saveError.value = null
     }
 
     suspend fun transcribeAudio(audioFile: java.io.File): Result<String> {
@@ -477,7 +496,8 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
             }
         }
 
-        chatJob = viewModelScope.launch {
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val userHistoryMessage = ChatMessage(role = ChatMessage.ROLE_USER, content = userInput)
             val passAssistantContent = StringBuilder()
             val pendingAssistantContent = StringBuilder()
@@ -485,7 +505,9 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
             var lastFlushAtMs = 0L
 
             try {
+                awaitPendingSaves(generation)
                 currentCoroutineContext().ensureActive()
+                if (generation != historyGeneration) return@launch
                 repo.streamMessage(
                     requestInput,
                     promptHistory,
@@ -667,28 +689,23 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
                                 )
                             }
                             conversationHistory.addAll(turnMessages)
-                            store.appendMessages(
-                                conversationId = conversationId,
-                                messages = turnMessages.map {
-                                    ConversationMessageDraft(
-                                        role = it.role,
-                                        content = it.content,
-                                        kind = it.kind,
-                                        turnId = it.turnId,
-                                        toolCallId = it.toolCallId,
-                                        toolName = it.toolName,
-                                        toolArgumentsJson = it.toolArgumentsJson,
-                                        isError = it.isError,
-                                        reasoningText = it.reasoningText,
-                                        reasoningSummary = it.reasoningSummary,
-                                        encryptedReasoning = it.encryptedReasoning,
-                                        includeInPrompt = it.includeInPrompt,
-                                        searchable = it.searchable
-                                    )
-                                }
-                            )
-                            currentCoroutineContext().ensureActive()
-                            if (generation != historyGeneration) return@collect
+                            val drafts = turnMessages.map {
+                                ConversationMessageDraft(
+                                    role = it.role,
+                                    content = it.content,
+                                    kind = it.kind,
+                                    turnId = it.turnId,
+                                    toolCallId = it.toolCallId,
+                                    toolName = it.toolName,
+                                    toolArgumentsJson = it.toolArgumentsJson,
+                                    isError = it.isError,
+                                    reasoningText = it.reasoningText,
+                                    reasoningSummary = it.reasoningSummary,
+                                    encryptedReasoning = it.encryptedReasoning,
+                                    includeInPrompt = it.includeInPrompt,
+                                    searchable = it.searchable
+                                )
+                            }
                             activityCallback?.invoke()
 
                             updateUiMessage(
@@ -699,6 +716,12 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
                                 renderMode = RenderMode.MARKDOWN,
                                 showTypingDots = false,
                                 traceItems = traceItems.toList()
+                            )
+                            enqueueTurnSave(
+                                store = store,
+                                conversationId = conversationId,
+                                drafts = drafts,
+                                generation = generation
                             )
                         }
                     }
@@ -734,23 +757,25 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
             finally {
                 withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
                     releasePower()
-                    if (generation == historyGeneration) {
+                    if (generation == historyGeneration && chatJob === job) {
                         _isLoading.value = false
                         chatJob = null
                     }
                 }
             }
         }
+        chatJob = job
         // A reserved run can be canceled before its coroutine enters the try/finally.
-        chatJob?.invokeOnCompletion {
+        job.invokeOnCompletion {
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 releasePower()
-                if (generation == historyGeneration) {
+                if (generation == historyGeneration && chatJob === job) {
                     _isLoading.value = false
                     chatJob = null
                 }
             }
         }
+        job.start()
     }
 
     fun sendImageGenerationRequest(prompt: String) {
@@ -1013,6 +1038,57 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
         conversationReady = state.ready
     }
 
+    private fun enqueueTurnSave(
+        store: ConversationStore,
+        conversationId: String,
+        drafts: List<ConversationMessageDraft>,
+        generation: Long
+    ) {
+        if (drafts.isEmpty()) return
+        lateinit var saveJob: Job
+        saveJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            saveMutex.withLock {
+                currentCoroutineContext().ensureActive()
+                if (generation != historyGeneration) return@withLock
+                try {
+                    withContext(saveDispatcher) {
+                        store.appendMessages(
+                            conversationId = conversationId,
+                            messages = drafts
+                        )
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (generation == historyGeneration) {
+                        reportSaveError(error)
+                    }
+                }
+            }
+        }
+        pendingSaveJobs.add(saveJob)
+        saveJob.invokeOnCompletion {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                pendingSaveJobs.remove(saveJob)
+            }
+        }
+        saveJob.start()
+    }
+
+    private suspend fun awaitPendingSaves(generation: Long) {
+        while (generation == historyGeneration) {
+            val activeSaves = pendingSaveJobs.filter { !it.isCompleted }
+            if (activeSaves.isEmpty()) return
+            activeSaves.forEach { it.join() }
+        }
+    }
+
+    private fun reportSaveError(error: Exception) {
+        val message = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        _saveError.value = message
+    }
+
     private fun reportNavigationError(prefix: String?, error: Exception, detail: Exception? = null) {
         val message = error.message ?: error.javaClass.simpleName
         _storageError.value = buildString {
@@ -1036,6 +1112,9 @@ class HomeViewModel(private val messagePreparationDispatcher: CoroutineDispatche
         beforeStart?.invoke()
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             navigationMutex.withLock {
+                if (generation != historyGeneration) return@withLock
+                currentCoroutineContext().ensureActive()
+                awaitPendingSaves(generation)
                 if (generation != historyGeneration) return@withLock
                 currentCoroutineContext().ensureActive()
                 val previous = previousState ?: captureNavigationState()

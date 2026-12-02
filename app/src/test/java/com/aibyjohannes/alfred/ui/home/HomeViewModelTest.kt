@@ -2351,4 +2351,521 @@ class HomeViewModelTest {
         viewModel.consumeSharedText()
         assert(viewModel.sharedText.value == null)
     }
+
+    @Test
+    fun `slow multi-step save unlocks input immediately off main thread and reopens intact`() = runTest {
+        val rootDir = temporaryFolder.newFolder()
+        val realStore = FileConversationStore(
+            FileChatHistoryStorage(rootDir),
+            ObjectMapper(),
+            MemoryConversationIndex(),
+            testDispatcher
+        )
+        val saveScheduler = TestCoroutineScheduler()
+        val saveDispatcher = StandardTestDispatcher(saveScheduler)
+        viewModel = HomeViewModel(testDispatcher, saveDispatcher)
+
+        val saveStarted = CompletableDeferred<Unit>()
+        val releaseSave = CompletableDeferred<Unit>()
+        val gatedStore = object : ConversationStore by realStore {
+            override suspend fun appendMessages(
+                conversationId: String,
+                messages: List<com.aibyjohannes.alfred.data.local.ConversationMessageDraft>
+            ) {
+                saveStarted.complete(Unit)
+                releaseSave.await()
+                realStore.appendMessages(conversationId, messages)
+            }
+        }
+
+        every { apiKeyStore.hasApiKey() } returns true
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } returns flowOf(
+            ChatStreamEvent.PassStarted(0),
+            ChatStreamEvent.ReasoningDelta(0, id = "r-1", textChunk = null, summaryChunk = "Check facts"),
+            ChatStreamEvent.ToolCallRequested(0, toolCallId = "call-1", name = "WebSearchTool", argumentsJson = """{"query":"mars"}"""),
+            ChatStreamEvent.ToolResultAvailable(0, toolCallId = "call-1", name = "WebSearchTool", result = "Mars is red.", isError = false),
+            ChatStreamEvent.PassStarted(1),
+            ChatStreamEvent.TextDelta(1, "Mars is known as the Red Planet."),
+            ChatStreamEvent.Completed(
+                ChatTurnResult(
+                    content = "Mars is known as the Red Planet.",
+                    toolCalls = emptyList(),
+                    intermediateMessages = listOf(
+                        CoreChatMessage(
+                            role = ChatMessage.ROLE_ASSISTANT,
+                            content = "Check facts",
+                            kind = CoreChatMessageKind.REASONING,
+                            turnId = "turn-1",
+                            reasoningSummary = "Check facts",
+                            includeInPrompt = false,
+                            searchable = false
+                        ),
+                        CoreChatMessage(
+                            role = ChatMessage.ROLE_ASSISTANT,
+                            content = """{"query":"mars"}""",
+                            kind = CoreChatMessageKind.TOOL_CALL,
+                            turnId = "turn-1",
+                            toolCallId = "call-1",
+                            toolName = "WebSearchTool",
+                            toolArgumentsJson = """{"query":"mars"}""",
+                            searchable = false
+                        ),
+                        CoreChatMessage(
+                            role = ChatMessage.ROLE_TOOL,
+                            content = "Mars is red.",
+                            kind = CoreChatMessageKind.TOOL_RESULT,
+                            turnId = "turn-1",
+                            toolCallId = "call-1",
+                            toolName = "WebSearchTool",
+                            searchable = false
+                        ),
+                        CoreChatMessage(
+                            role = ChatMessage.ROLE_ASSISTANT,
+                            content = "Mars is known as the Red Planet.",
+                            turnId = "turn-1"
+                        )
+                    )
+                )
+            )
+        )
+
+        viewModel.initialize(apiKeyStore, repository, gatedStore)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.sendMessage("Tell me about Mars")
+        testScheduler.advanceUntilIdle()
+
+        // Main thread unlocked before saveScheduler even runs file I/O.
+        assertFalse(saveStarted.isCompleted)
+        assertEquals(false, viewModel.isLoading.value)
+        assertEquals(false, viewModel.isConversationLoading.value)
+        val renderedAssistant = viewModel.messages.value.orEmpty().last()
+        assertEquals("Mars is known as the Red Planet.", renderedAssistant.content)
+        assertFalse(renderedAssistant.isStreaming)
+        assertFalse(renderedAssistant.isError)
+        assertTrue(renderedAssistant.traceItems.any { it.kind == UiTraceKind.TOOL_CALL })
+
+        saveScheduler.runCurrent()
+        assertTrue(saveStarted.isCompleted)
+        assertEquals(false, viewModel.isLoading.value)
+
+        releaseSave.complete(Unit)
+        saveScheduler.advanceUntilIdle()
+        testScheduler.advanceUntilIdle()
+
+        // Reopen from disk in a fresh store and ViewModel to simulate an app restart.
+        val reopenedStore = FileConversationStore(
+            FileChatHistoryStorage(rootDir),
+            ObjectMapper(),
+            MemoryConversationIndex(),
+            testDispatcher
+        )
+        val reopenedViewModel = HomeViewModel(testDispatcher)
+        reopenedViewModel.initialize(apiKeyStore, repository, reopenedStore)
+        testScheduler.advanceUntilIdle()
+
+        val reopenedMessages = reopenedViewModel.messages.value.orEmpty()
+        assertEquals(listOf("Tell me about Mars", "Mars is known as the Red Planet."), reopenedMessages.map { it.content })
+        assertTrue(reopenedMessages.last().traceItems.any { it.kind == UiTraceKind.REASONING && it.content == "Check facts" })
+        assertTrue(reopenedMessages.last().traceItems.any { it.kind == UiTraceKind.TOOL_CALL && it.content == """{"query":"mars"}""" })
+        assertTrue(reopenedMessages.last().traceItems.any { it.kind == UiTraceKind.TOOL_RESULT && it.content == "Mars is red." })
+    }
+
+    @Test
+    fun `follow-up send during slow save queues behind in-flight save without reordering`() = runTest {
+        val rootDir = temporaryFolder.newFolder()
+        val realStore = FileConversationStore(
+            FileChatHistoryStorage(rootDir),
+            ObjectMapper(),
+            MemoryConversationIndex(),
+            testDispatcher
+        )
+        val events = mutableListOf<String>()
+        val firstSaveStarted = CompletableDeferred<Unit>()
+        val releaseFirstSave = CompletableDeferred<Unit>()
+        var saveCount = 0
+        val gatedStore = object : ConversationStore by realStore {
+            override suspend fun appendMessages(
+                conversationId: String,
+                messages: List<com.aibyjohannes.alfred.data.local.ConversationMessageDraft>
+            ) {
+                val turnNumber = ++saveCount
+                events += "save-$turnNumber-start"
+                if (turnNumber == 1) {
+                    firstSaveStarted.complete(Unit)
+                    releaseFirstSave.await()
+                }
+                realStore.appendMessages(conversationId, messages)
+                events += "save-$turnNumber-end"
+            }
+        }
+
+        every { apiKeyStore.hasApiKey() } returns true
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } answers {
+            val prompt = firstArg<String>()
+            val history = secondArg<List<ChatMessage>>()
+            events += "stream:$prompt(history=${history.size})"
+            val reply = "Reply to $prompt"
+            flowOf(
+                ChatStreamEvent.PassStarted(0),
+                ChatStreamEvent.Completed(
+                    ChatTurnResult(
+                        content = reply,
+                        toolCalls = emptyList(),
+                        intermediateMessages = listOf(CoreChatMessage(role = ChatMessage.ROLE_ASSISTANT, content = reply))
+                    )
+                )
+            )
+        }
+
+        viewModel.initialize(apiKeyStore, repository, gatedStore)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.sendMessage("First turn")
+        testScheduler.runCurrent()
+
+        assertTrue(firstSaveStarted.isCompleted)
+        assertEquals(false, viewModel.isLoading.value)
+
+        // Immediately send Turn 2 while Save 1 is still in flight.
+        viewModel.sendMessage("Second turn")
+        testScheduler.runCurrent()
+
+        assertEquals(true, viewModel.isLoading.value)
+        assertEquals(
+            listOf("First turn", "Reply to First turn", "Second turn", ""),
+            viewModel.messages.value.orEmpty().map { it.content }
+        )
+        // Turn 2's stream must wait until Save 1 finishes.
+        assertEquals(listOf("stream:First turn(history=0)", "save-1-start"), events)
+
+        releaseFirstSave.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(false, viewModel.isLoading.value)
+        assertEquals(
+            listOf(
+                "stream:First turn(history=0)",
+                "save-1-start",
+                "save-1-end",
+                "stream:Second turn(history=2)",
+                "save-2-start",
+                "save-2-end"
+            ),
+            events
+        )
+        val conversationId = requireNotNull(viewModel.activeConversationId.value)
+        val stored = realStore.loadMessages(conversationId)
+        assertEquals(
+            listOf("First turn", "Reply to First turn", "Second turn", "Reply to Second turn"),
+            stored.map { it.content }
+        )
+    }
+
+    @Test
+    fun `stopping queued follow-up send does not cancel in-flight save of preceding turn`() = runTest {
+        val rootDir = temporaryFolder.newFolder()
+        val realStore = FileConversationStore(
+            FileChatHistoryStorage(rootDir),
+            ObjectMapper(),
+            MemoryConversationIndex(),
+            testDispatcher
+        )
+        val saveStarted = CompletableDeferred<Unit>()
+        val releaseSave = CompletableDeferred<Unit>()
+        val gatedStore = object : ConversationStore by realStore {
+            override suspend fun appendMessages(
+                conversationId: String,
+                messages: List<com.aibyjohannes.alfred.data.local.ConversationMessageDraft>
+            ) {
+                saveStarted.complete(Unit)
+                releaseSave.await()
+                realStore.appendMessages(conversationId, messages)
+            }
+        }
+
+        every { apiKeyStore.hasApiKey() } returns true
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } returns flowOf(
+            ChatStreamEvent.PassStarted(0),
+            ChatStreamEvent.Completed(
+                ChatTurnResult(
+                    content = "Turn 1 answer",
+                    toolCalls = emptyList(),
+                    intermediateMessages = listOf(CoreChatMessage(role = ChatMessage.ROLE_ASSISTANT, content = "Turn 1 answer"))
+                )
+            )
+        )
+
+        viewModel.initialize(apiKeyStore, repository, gatedStore)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.sendMessage("Turn 1")
+        testScheduler.runCurrent()
+        assertTrue(saveStarted.isCompleted)
+        assertEquals(false, viewModel.isLoading.value)
+
+        viewModel.sendMessage("Turn 2 cancelled")
+        testScheduler.runCurrent()
+        assertEquals(true, viewModel.isLoading.value)
+
+        viewModel.stopGeneration()
+        testScheduler.runCurrent()
+        assertEquals(false, viewModel.isLoading.value)
+        verify(exactly = 1) { repository.streamMessage(any(), any(), any(), any(), any(), any()) }
+
+        releaseSave.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        val conversationId = requireNotNull(viewModel.activeConversationId.value)
+        assertEquals(
+            listOf("Turn 1", "Turn 1 answer"),
+            realStore.loadMessages(conversationId).map { it.content }
+        )
+    }
+
+    @Test
+    fun `navigation and new chat during slow save queue behind in-flight save`() = runTest {
+        val rootDir = temporaryFolder.newFolder()
+        val realStore = FileConversationStore(
+            FileChatHistoryStorage(rootDir),
+            ObjectMapper(),
+            MemoryConversationIndex(),
+            testDispatcher
+        )
+        val personal = realStore.getOrCreateActiveWorkspace()
+        val firstChat = realStore.createConversation()
+        val secondChat = realStore.createConversation()
+        realStore.appendMessage(secondChat.id, ChatMessage.ROLE_USER, "Existing second chat")
+        val work = realStore.createWorkspace("Work")
+        val workChat = realStore.createConversation()
+        realStore.appendMessage(workChat.id, ChatMessage.ROLE_USER, "Work chat")
+        realStore.switchActiveWorkspace(personal.id)
+        realStore.switchActiveConversation(firstChat.id)
+
+        val events = mutableListOf<String>()
+        var saveStarted = CompletableDeferred<Unit>()
+        var releaseSave = CompletableDeferred<Unit>()
+        val gatedStore = object : ConversationStore by realStore {
+            override suspend fun appendMessages(
+                conversationId: String,
+                messages: List<com.aibyjohannes.alfred.data.local.ConversationMessageDraft>
+            ) {
+                events += "save-start:$conversationId"
+                saveStarted.complete(Unit)
+                releaseSave.await()
+                realStore.appendMessages(conversationId, messages)
+                events += "save-end:$conversationId"
+            }
+
+            override suspend fun switchActiveConversation(conversationId: String): ConversationSummary {
+                events += "switch-chat:$conversationId"
+                return realStore.switchActiveConversation(conversationId)
+            }
+
+            override suspend fun switchActiveWorkspace(workspaceId: String): WorkspaceSummary {
+                events += "switch-ws:$workspaceId"
+                return realStore.switchActiveWorkspace(workspaceId)
+            }
+
+            override suspend fun createConversation(): ConversationSummary {
+                events += "create-chat"
+                return realStore.createConversation()
+            }
+        }
+
+        every { apiKeyStore.hasApiKey() } returns true
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } answers {
+            val prompt = firstArg<String>()
+            flowOf(
+                ChatStreamEvent.PassStarted(0),
+                ChatStreamEvent.Completed(
+                    ChatTurnResult(
+                        content = "Answer: $prompt",
+                        toolCalls = emptyList(),
+                        intermediateMessages = listOf(
+                            CoreChatMessage(role = ChatMessage.ROLE_ASSISTANT, content = "Answer: $prompt")
+                        )
+                    )
+                )
+            )
+        }
+
+        viewModel.initialize(apiKeyStore, repository, gatedStore)
+        testScheduler.advanceUntilIdle()
+
+        // 1. Conversation switch queued behind slow save
+        viewModel.sendMessage("Save before switching chat")
+        testScheduler.runCurrent()
+        assertTrue(saveStarted.isCompleted)
+        assertEquals(false, viewModel.isLoading.value)
+
+        viewModel.selectConversation(secondChat.id)
+        testScheduler.runCurrent()
+        assertEquals(listOf("save-start:${firstChat.id}"), events)
+
+        releaseSave.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertEquals(
+            listOf("save-start:${firstChat.id}", "save-end:${firstChat.id}", "switch-chat:${secondChat.id}"),
+            events
+        )
+        assertEquals(secondChat.id, viewModel.activeConversationId.value)
+        assertEquals(
+            listOf("Save before switching chat", "Answer: Save before switching chat"),
+            realStore.loadMessages(firstChat.id).map { it.content }
+        )
+
+        // 2. Workspace switch queued behind slow save
+        events.clear()
+        saveStarted = CompletableDeferred()
+        releaseSave = CompletableDeferred()
+        viewModel.sendMessage("Save before switching workspace")
+        testScheduler.runCurrent()
+        assertTrue(saveStarted.isCompleted)
+        assertEquals(false, viewModel.isLoading.value)
+
+        viewModel.switchWorkspace(work.id)
+        testScheduler.runCurrent()
+        assertEquals(listOf("save-start:${secondChat.id}"), events)
+
+        releaseSave.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertEquals(
+            listOf("save-start:${secondChat.id}", "save-end:${secondChat.id}", "switch-ws:${work.id}"),
+            events
+        )
+        assertEquals(work.id, viewModel.activeWorkspaceId.value)
+
+        // 3. New Chat queued behind slow save
+        events.clear()
+        saveStarted = CompletableDeferred()
+        releaseSave = CompletableDeferred()
+        viewModel.sendMessage("Save before new chat")
+        testScheduler.runCurrent()
+        assertTrue(saveStarted.isCompleted)
+        assertEquals(false, viewModel.isLoading.value)
+
+        viewModel.requestNewChat()
+        testScheduler.runCurrent()
+        assertEquals(listOf("save-start:${workChat.id}"), events)
+
+        releaseSave.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertEquals(
+            listOf("save-start:${workChat.id}", "save-end:${workChat.id}", "create-chat"),
+            events
+        )
+        assertTrue(viewModel.messages.value.orEmpty().isEmpty())
+        assertEquals(
+            listOf("Work chat", "Save before new chat", "Answer: Save before new chat"),
+            realStore.loadMessages(workChat.id).map { it.content }
+        )
+    }
+
+    @Test
+    fun `background save failure surfaces saveError while keeping completed turn in memory`() = runTest {
+        seedNavigation(history = emptyList())
+        val releaseSave = CompletableDeferred<Unit>()
+        coEvery { conversationStore.appendMessages(any(), any()) } coAnswers {
+            releaseSave.await()
+            throw IllegalStateException("Storage full")
+        }
+        every { repository.streamMessage("First prompt", any(), any(), any(), any(), any()) } returns flowOf(
+            ChatStreamEvent.PassStarted(0),
+            ChatStreamEvent.Completed(
+                ChatTurnResult(
+                    content = "Kept in memory",
+                    toolCalls = emptyList(),
+                    intermediateMessages = listOf(CoreChatMessage(role = ChatMessage.ROLE_ASSISTANT, content = "Kept in memory"))
+                )
+            )
+        )
+        every { repository.streamMessage("Next prompt", any(), any(), any(), any(), any()) } returns flowOf()
+
+        viewModel.initialize(apiKeyStore, repository, conversationStore)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.sendMessage("First prompt")
+        testScheduler.runCurrent()
+        assertEquals(false, viewModel.isLoading.value)
+        assertEquals(null, viewModel.saveError.value)
+
+        releaseSave.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("Storage full", viewModel.saveError.value)
+        assertEquals(null, viewModel.storageError.value)
+        assertEquals(false, viewModel.isLoading.value)
+        val rendered = viewModel.messages.value.orEmpty()
+        assertEquals(listOf("First prompt", "Kept in memory"), rendered.map { it.content })
+        assertFalse(rendered.last().isError)
+        assertFalse(rendered.last().isStreaming)
+
+        viewModel.consumeSaveError()
+        assertEquals(null, viewModel.saveError.value)
+
+        // Follow-up still carries the completed turn in memory.
+        coEvery { conversationStore.appendMessages(any(), any()) } returns Unit
+        viewModel.sendMessage("Next prompt")
+        testScheduler.advanceUntilIdle()
+        verify {
+            repository.streamMessage(
+                "Next prompt",
+                match { it.map { msg -> msg.content } == listOf("First prompt", "Kept in memory") },
+                any(),
+                null,
+                "old",
+                any()
+            )
+        }
+    }
+
+    @Test
+    fun `replacing history root cancels stale background save without leaking saveError`() = runTest {
+        seedNavigation(history = emptyList())
+        every { conversationStore.storageIdentity } returns "/root/one"
+        val saveStarted = CompletableDeferred<Unit>()
+        val releaseCleanup = CompletableDeferred<Unit>()
+        coEvery { conversationStore.appendMessages(any(), any()) } coAnswers {
+            saveStarted.complete(Unit)
+            try {
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                withContext(NonCancellable) {
+                    releaseCleanup.await()
+                    throw IllegalStateException("obsolete save failed")
+                }
+            }
+        }
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } returns flowOf(
+            ChatStreamEvent.PassStarted(0),
+            ChatStreamEvent.Completed(
+                ChatTurnResult(
+                    content = "Old root reply",
+                    toolCalls = emptyList(),
+                    intermediateMessages = listOf(CoreChatMessage(role = ChatMessage.ROLE_ASSISTANT, content = "Old root reply"))
+                )
+            )
+        )
+
+        viewModel.initialize(apiKeyStore, repository, conversationStore)
+        testScheduler.advanceUntilIdle()
+        viewModel.sendMessage("Old root turn")
+        testScheduler.runCurrent()
+        assertTrue(saveStarted.isCompleted)
+
+        val replacement: ConversationStore = mockk(relaxed = true)
+        seedNavigation(replacement, "replacement", "replacement-ws")
+        every { replacement.storageIdentity } returns "/root/two"
+        viewModel.initialize(apiKeyStore, repository, replacement)
+        testScheduler.runCurrent()
+        coVerify(exactly = 0) { replacement.getOrCreateActiveWorkspace() }
+
+        releaseCleanup.complete(Unit)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("replacement", viewModel.activeConversationId.value)
+        assertEquals(null, viewModel.saveError.value)
+        assertEquals(null, viewModel.storageError.value)
+    }
 }
