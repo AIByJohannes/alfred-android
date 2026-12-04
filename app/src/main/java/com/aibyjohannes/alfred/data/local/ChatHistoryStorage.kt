@@ -112,15 +112,25 @@ class FileChatHistoryStorage(
     override fun appendLine(path: List<String>, line: String, mimeType: String) {
         val file = fileAt(path)
         file.parentFile?.mkdirs()
+        val needsLeadingNewline = file.exists() && file.length() > 0L && !endsWithNewline(file)
         FileOutputStream(file, true).use { stream ->
             val writer = OutputStreamWriter(stream, Charsets.UTF_8)
+            if (needsLeadingNewline) writer.write("\n")
             writer.write(line)
             writer.write("\n")
             writer.flush()
             stream.fd.sync()
         }
-        check(file.readText().endsWith("$line\n")) { "Append verification failed: ${path.joinToString("/")}" }
+        check(endsWithCompleteLine(file.readText(), line)) { "Append verification failed: ${path.joinToString("/")}" }
     }
+
+    private fun endsWithNewline(file: File): Boolean =
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            val length = raf.length()
+            if (length == 0L) return true
+            raf.seek(length - 1)
+            raf.read() == '\n'.code
+        }
 
     override fun replaceTextVerified(path: List<String>, text: String, mimeType: String) {
         val target = fileAt(path)
@@ -240,9 +250,11 @@ class DocumentChatHistoryStorage private constructor(
 
     override fun appendLine(path: List<String>, line: String, mimeType: String) {
         val file = getOrCreateFile(path, mimeType)
-        writeAndSync(file, "$line\n", "wa")
+        val existing = readDocumentText(file)
+        val payload = if (existing.isNotEmpty() && !existing.endsWith("\n")) "\n$line\n" else "$line\n"
+        writeAndSync(file, payload, "wa")
         val written = (readText(path) as? StorageReadResult.Found)?.text
-        check(written?.endsWith("$line\n") == true) {
+        check(endsWithCompleteLine(written, line)) {
             "Append verification failed: ${path.joinToString("/")}"
         }
     }
@@ -439,6 +451,12 @@ class DocumentChatHistoryStorage private constructor(
             }
         }
     }
+}
+
+private fun endsWithCompleteLine(text: String?, line: String): Boolean {
+    if (text == null) return false
+    val expected = "$line\n"
+    return text == expected || text.endsWith("\n$expected")
 }
 
 private fun requireValidNewName(newName: String) {

@@ -74,8 +74,10 @@ class FileConversationStore internal constructor(
         val workspace = snapshot.activeWorkspaces().firstOrNull { it.id == workspaceId }
             ?: throw IllegalArgumentException("Workspace not found: $workspaceId")
         beginFileChange()
+        val workspacePath = listOf(WORKSPACES_DIR, workspace.folderName, WORKSPACE_FILE)
+        repairInterruptedTailIfNeeded(workspacePath)
         appendEvent(
-            listOf(WORKSPACES_DIR, workspace.folderName, WORKSPACE_FILE),
+            workspacePath,
             workspaceEvent(WORKSPACE_RENAMED, workspaceId, newName)
         )
         publishSnapshot(refreshWorkspace(workspace.folderName, snapshot))
@@ -87,8 +89,10 @@ class FileConversationStore internal constructor(
         val workspace = snapshot.activeWorkspaces().firstOrNull { it.id == workspaceId }
             ?: throw IllegalArgumentException("Workspace not found: $workspaceId")
         beginFileChange()
+        val workspacePath = listOf(WORKSPACES_DIR, workspace.folderName, WORKSPACE_FILE)
+        repairInterruptedTailIfNeeded(workspacePath)
         appendEvent(
-            listOf(WORKSPACES_DIR, workspace.folderName, WORKSPACE_FILE),
+            workspacePath,
             workspaceEvent(WORKSPACE_DELETED, workspaceId, workspace.name)
         )
         if (index.activeWorkspaceId() == workspaceId) index.setActiveWorkspaceId(null)
@@ -176,8 +180,15 @@ class FileConversationStore internal constructor(
             val conversation = previousSnapshot.conversations.firstOrNull { it.id == conversationId && !it.deleted }
                 ?: throw IllegalArgumentException("Conversation not found: $conversationId")
             beginFileChange(conversation.filePath)
-            messages.forEach { draft -> appendEvent(conversation.filePath, messageEvent(conversationId, draft)) }
-            if (conversation.title.isNullOrBlank()) {
+            val rawBeforeAppend = repairInterruptedTailIfNeeded(conversation.filePath)
+                ?: throw IllegalStateException("Conversation file is unavailable: ${conversation.filePath.last()}")
+            val existingOnDisk = parseConversation(conversation.filePath, rawBeforeAppend)
+            val committedEventIds = existingOnDisk.messages.mapTo(mutableSetOf()) { it.eventId }
+            val pendingMessages = messages.filter { draft ->
+                draft.eventId == null || draft.eventId !in committedEventIds
+            }
+            pendingMessages.forEach { draft -> appendEvent(conversation.filePath, messageEvent(conversationId, draft)) }
+            if (existingOnDisk.title.isNullOrBlank()) {
                 messages.firstOrNull { it.role == ChatMessage.ROLE_USER }?.let { firstUser ->
                     appendEvent(conversation.filePath, conversationTitleEvent(conversationId, buildConversationTitle(firstUser.content)))
                 }
@@ -191,6 +202,7 @@ class FileConversationStore internal constructor(
             ?: return@withStoreLock
         val wasSelected = index.activeConversationId(conversation.workspaceId) == conversationId
         beginFileChange(conversation.filePath)
+        repairInterruptedTailIfNeeded(conversation.filePath)
         appendEvent(conversation.filePath, baseEvent(CONVERSATION_DELETED).apply {
             put("conversationId", conversationId)
         })
@@ -206,6 +218,7 @@ class FileConversationStore internal constructor(
         val conversation = previousSnapshot.conversations.firstOrNull { it.id == conversationId && it.deleted }
             ?: return@withStoreLock
         beginFileChange(conversation.filePath)
+        repairInterruptedTailIfNeeded(conversation.filePath)
         appendEvent(conversation.filePath, baseEvent(CONVERSATION_RESTORED).apply {
             put("conversationId", conversationId)
             put("timestampEpochMs", System.currentTimeMillis())
@@ -581,6 +594,7 @@ class FileConversationStore internal constructor(
         var updatedAt = 0L
         var deleted = false
         val messages = mutableListOf<IndexedMessage>()
+        val seenEventIds = mutableSetOf<String>()
         parseJsonLines(raw).forEachIndexed { ordinal, event ->
             when (event.path("eventType").asText()) {
                 CONVERSATION_CREATED -> {
@@ -595,8 +609,11 @@ class FileConversationStore internal constructor(
                     val conversation = id ?: event.path("conversationId").asText().toLegacyId()
                     if (conversation.isBlank()) return@forEachIndexed
                     val timestamp = event.path("createdAtEpochMs").asLong(System.currentTimeMillis())
-                    messages += event.toIndexedMessage(conversation, ordinal.toLong(), timestamp)
-                    updatedAt = maxOf(updatedAt, timestamp)
+                    val indexed = event.toIndexedMessage(conversation, ordinal.toLong(), timestamp)
+                    if (seenEventIds.add(indexed.eventId)) {
+                        messages += indexed
+                        updatedAt = maxOf(updatedAt, timestamp)
+                    }
                 }
                 TITLE_CHANGED -> {
                     title = event.path("title").asText()
@@ -783,7 +800,7 @@ class FileConversationStore internal constructor(
     }
 
     private fun messageEvent(conversationId: String, draft: ConversationMessageDraft) = baseEvent(MESSAGE_APPENDED).apply {
-        put("eventId", UUID.randomUUID().toString())
+        put("eventId", draft.eventId ?: UUID.randomUUID().toString())
         put("id", randomPositiveLong())
         put("conversationId", conversationId)
         put("role", draft.role)
@@ -805,6 +822,27 @@ class FileConversationStore internal constructor(
     private fun baseEvent(type: String): ObjectNode = objectMapper.createObjectNode().apply {
         put("schemaVersion", SCHEMA_VERSION)
         put("eventType", type)
+    }
+
+    private fun repairInterruptedTailIfNeeded(path: List<String>): String? {
+        val existing = (storage.readText(path) as? StorageReadResult.Found)?.text ?: return null
+        if (existing.isEmpty()) return existing
+        val lines = existing.lineSequence().filter { it.isNotBlank() }.toList()
+        if (lines.isEmpty()) {
+            if (!existing.endsWith("\n")) {
+                storage.replaceTextVerified(path, "", JSONL_MIME_TYPE)
+                return ""
+            }
+            return existing
+        }
+        if (runCatching { objectMapper.readTree(lines.last()) }.isSuccess) {
+            return existing
+        }
+        val validPrefix = lines.dropLast(1)
+        validPrefix.forEach { objectMapper.readTree(it) }
+        val sanitized = if (validPrefix.isEmpty()) "" else validPrefix.joinToString("\n", postfix = "\n")
+        storage.replaceTextVerified(path, sanitized, JSONL_MIME_TYPE)
+        return sanitized
     }
 
     private fun appendEvent(path: List<String>, event: ObjectNode) {

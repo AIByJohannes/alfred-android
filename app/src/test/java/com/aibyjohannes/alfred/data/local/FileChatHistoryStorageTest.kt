@@ -214,6 +214,19 @@ class FileChatHistoryStorageTest {
     }
 
     @Test
+    fun `appendLine starts on a new line when existing file lacks trailing newline`() {
+        val rootDir = temporaryFolder.newFolder()
+        val storage = FileChatHistoryStorage(rootDir)
+        val path = listOf("interrupted.jsonl")
+        val file = File(rootDir, "interrupted.jsonl")
+        file.writeText("{\"partial\":true")
+
+        storage.appendLine(path, "{\"complete\":true}")
+
+        assertEquals("{\"partial\":true\n{\"complete\":true}\n", file.readText())
+    }
+
+    @Test
     fun `delete removes files and directories`() {
         val rootDir = temporaryFolder.newFolder()
         val storage = FileChatHistoryStorage(rootDir)

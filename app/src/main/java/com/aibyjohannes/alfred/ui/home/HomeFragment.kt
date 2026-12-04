@@ -588,7 +588,9 @@ class HomeFragment : Fragment() {
                     binding.root,
                     getString(R.string.chat_save_failed, detail),
                     Snackbar.LENGTH_LONG
-                ).show()
+                ).setAction(R.string.retry) {
+                    homeViewModel.retryPendingSaves()
+                }.show()
                 homeViewModel.consumeSaveError()
             }
         }

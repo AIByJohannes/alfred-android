@@ -495,6 +495,47 @@ class FileConversationStoreTest {
         assertEquals("before rebuild", store.loadMessages(chat.id).single().content)
     }
 
+    @Test
+    fun `append after interrupted partial JSONL tail preserves history and persists new message on reopen`() = runTest {
+        val root = temporaryFolder.newFolder()
+        val firstStore = FileConversationStore(root)
+        val chat = firstStore.getOrCreateActiveConversation()
+        firstStore.appendMessage(chat.id, "user", "earlier message")
+
+        // Simulate an interrupted write leaving an incomplete JSONL fragment without a trailing newline.
+        val file = conversationFiles(root).single()
+        file.appendText("{\"schemaVersion\":1,\"eventType\":\"messageAppended\",\"content\":\"truncated")
+
+        val reopened = FileConversationStore(root)
+        reopened.appendMessage(chat.id, "assistant", "new message after interruption")
+
+        val fresh = FileConversationStore(root)
+        assertEquals(
+            listOf("earlier message", "new message after interruption"),
+            fresh.loadMessages(chat.id).map { it.content }
+        )
+    }
+
+    @Test
+    fun `append after complete final JSONL record missing trailing newline preserves both records`() = runTest {
+        val root = temporaryFolder.newFolder()
+        val firstStore = FileConversationStore(root)
+        val chat = firstStore.getOrCreateActiveConversation()
+        firstStore.appendMessage(chat.id, "user", "earlier message")
+
+        val file = conversationFiles(root).single()
+        file.writeText(file.readText().trimEnd('\n'))
+
+        val reopened = FileConversationStore(root)
+        reopened.appendMessage(chat.id, "assistant", "follow up")
+
+        val fresh = FileConversationStore(root)
+        assertEquals(
+            listOf("earlier message", "follow up"),
+            fresh.loadMessages(chat.id).map { it.content }
+        )
+    }
+
     private fun conversationFiles(root: File): List<File> = root.walkTopDown()
         .filter { it.isFile && it.name.startsWith("conversation-") && it.extension == "jsonl" }
         .toList()

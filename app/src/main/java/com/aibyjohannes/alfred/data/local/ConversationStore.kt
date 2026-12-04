@@ -43,7 +43,8 @@ data class ConversationMessageDraft(
     val reasoningSummary: String? = null,
     val encryptedReasoning: String? = null,
     val includeInPrompt: Boolean = true,
-    val searchable: Boolean = true
+    val searchable: Boolean = true,
+    val eventId: String? = null
 )
 
 interface ConversationStore {

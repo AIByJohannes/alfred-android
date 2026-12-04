@@ -2868,4 +2868,225 @@ class HomeViewModelTest {
         assertEquals(null, viewModel.saveError.value)
         assertEquals(null, viewModel.storageError.value)
     }
+
+    @Test
+    fun `retrying a failed image generation request preserves the original execution prompt and short bubble`() = runTest {
+        seedNavigation(history = emptyList())
+        val capturedRequests = mutableListOf<String>()
+        var attempts = 0
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } answers {
+            val request = firstArg<String>()
+            capturedRequests += request
+            attempts++
+            if (attempts <= 2) {
+                kotlinx.coroutines.flow.flow {
+                    throw IllegalStateException("transient failure #$attempts")
+                }
+            } else {
+                flowOf(
+                    ChatStreamEvent.PassStarted(0),
+                    ChatStreamEvent.Completed(
+                        ChatTurnResult(
+                            content = "Here is your image.",
+                            toolCalls = emptyList(),
+                            intermediateMessages = listOf(
+                                CoreChatMessage(role = ChatMessage.ROLE_ASSISTANT, content = "Here is your image.")
+                            )
+                        )
+                    )
+                )
+            }
+        }
+
+        viewModel.initialize(apiKeyStore, repository, conversationStore)
+        testScheduler.advanceUntilIdle()
+
+        viewModel.sendImageGenerationRequest("a lighthouse at dusk")
+        testScheduler.advanceUntilIdle()
+
+        val expectedBubble = "Generate an image of a lighthouse at dusk"
+        val expectedExecutionPrompt =
+            "Generate an image of the following. You must call GenerateImageTool with a detailed prompt: a lighthouse at dusk"
+
+        val firstMessages = viewModel.messages.value.orEmpty()
+        assertEquals(expectedBubble, firstMessages.first().content)
+        assertTrue(firstMessages.last().isError)
+        assertEquals(listOf(expectedExecutionPrompt), capturedRequests)
+
+        // First retry (fails again)
+        viewModel.retryMessage(firstMessages.last().id)
+        testScheduler.advanceUntilIdle()
+        val secondMessages = viewModel.messages.value.orEmpty()
+        assertEquals(expectedBubble, secondMessages.first().content)
+        assertTrue(secondMessages.last().isError)
+        assertEquals(listOf(expectedExecutionPrompt, expectedExecutionPrompt), capturedRequests)
+
+        // Second retry (succeeds)
+        viewModel.retryMessage(secondMessages.last().id)
+        testScheduler.advanceUntilIdle()
+        val finalMessages = viewModel.messages.value.orEmpty()
+        assertEquals(listOf(expectedBubble, "Here is your image."), finalMessages.map { it.content })
+        assertFalse(finalMessages.last().isError)
+        assertEquals(
+            listOf(expectedExecutionPrompt, expectedExecutionPrompt, expectedExecutionPrompt),
+            capturedRequests
+        )
+    }
+
+    @Test
+    fun `failed background save recovers when storage becomes writable before switching chats and reopening`() = runTest {
+        val rootDir = temporaryFolder.newFolder()
+        val baseStorage = FileChatHistoryStorage(rootDir)
+        var failAppends = false
+        val flakyStorage = object : ChatHistoryStorage by baseStorage {
+            override fun appendLine(path: List<String>, line: String, mimeType: String) {
+                if (failAppends) throw IllegalStateException("Storage full")
+                baseStorage.appendLine(path, line, mimeType)
+            }
+        }
+        val realStore = FileConversationStore(flakyStorage, ObjectMapper(), MemoryConversationIndex(), testDispatcher)
+        val firstChat = realStore.createConversation()
+        val secondChat = realStore.createConversation()
+        realStore.appendMessage(secondChat.id, ChatMessage.ROLE_USER, "Second chat message")
+        realStore.switchActiveConversation(firstChat.id)
+
+        every { apiKeyStore.hasApiKey() } returns true
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } returns flowOf(
+            ChatStreamEvent.PassStarted(0),
+            ChatStreamEvent.Completed(
+                ChatTurnResult(
+                    content = "Saved after recovery",
+                    toolCalls = emptyList(),
+                    intermediateMessages = listOf(
+                        CoreChatMessage(role = ChatMessage.ROLE_ASSISTANT, content = "Saved after recovery")
+                    )
+                )
+            )
+        )
+
+        viewModel.initialize(apiKeyStore, repository, realStore)
+        testScheduler.advanceUntilIdle()
+
+        // Force first background save to fail with storage-full.
+        failAppends = true
+        viewModel.sendMessage("Do not lose me")
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("Storage full", viewModel.saveError.value)
+        assertEquals(listOf("Do not lose me", "Saved after recovery"), viewModel.messages.value.orEmpty().map { it.content })
+        assertTrue(realStore.loadMessages(firstChat.id).isEmpty())
+
+        // Restore writes, switch to another chat, and reopen the first chat.
+        failAppends = false
+        viewModel.selectConversation(secondChat.id)
+        testScheduler.advanceUntilIdle()
+        assertEquals(secondChat.id, viewModel.activeConversationId.value)
+
+        viewModel.selectConversation(firstChat.id)
+        testScheduler.advanceUntilIdle()
+        assertEquals(firstChat.id, viewModel.activeConversationId.value)
+        assertEquals(listOf("Do not lose me", "Saved after recovery"), viewModel.messages.value.orEmpty().map { it.content })
+
+        // Fresh store verifies persistence once on disk across reopen.
+        val freshStore = FileConversationStore(FileChatHistoryStorage(rootDir), ObjectMapper(), MemoryConversationIndex(), testDispatcher)
+        assertEquals(
+            listOf("Do not lose me", "Saved after recovery"),
+            freshStore.loadMessages(firstChat.id).map { it.content }
+        )
+    }
+
+    @Test
+    fun `failed background save that already committed partial records recovers without duplicating messages`() = runTest {
+        val rootDir = temporaryFolder.newFolder()
+        val baseStorage = FileChatHistoryStorage(rootDir)
+        var failOnAppendNumber: Int? = null
+        var appendCount = 0
+        val partialFailStorage = object : ChatHistoryStorage by baseStorage {
+            override fun appendLine(path: List<String>, line: String, mimeType: String) {
+                appendCount++
+                if (failOnAppendNumber != null && appendCount >= failOnAppendNumber!!) {
+                    throw IllegalStateException("Storage full mid-turn")
+                }
+                baseStorage.appendLine(path, line, mimeType)
+            }
+        }
+        val realStore = FileConversationStore(partialFailStorage, ObjectMapper(), MemoryConversationIndex(), testDispatcher)
+        val firstChat = realStore.createConversation()
+        val secondChat = realStore.createConversation()
+        realStore.appendMessage(secondChat.id, ChatMessage.ROLE_USER, "Other chat")
+        realStore.switchActiveConversation(firstChat.id)
+
+        every { apiKeyStore.hasApiKey() } returns true
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } returns flowOf(
+            ChatStreamEvent.PassStarted(0),
+            ChatStreamEvent.ToolCallRequested(0, toolCallId = "call-1", name = "WebSearchTool", argumentsJson = """{"q":"test"}"""),
+            ChatStreamEvent.ToolResultAvailable(0, toolCallId = "call-1", name = "WebSearchTool", result = "tool-out", isError = false),
+            ChatStreamEvent.PassStarted(1),
+            ChatStreamEvent.Completed(
+                ChatTurnResult(
+                    content = "Final reply",
+                    toolCalls = emptyList(),
+                    intermediateMessages = listOf(
+                        CoreChatMessage(
+                            role = ChatMessage.ROLE_ASSISTANT,
+                            content = """{"q":"test"}""",
+                            kind = CoreChatMessageKind.TOOL_CALL,
+                            turnId = "turn-partial",
+                            toolCallId = "call-1",
+                            toolName = "WebSearchTool",
+                            toolArgumentsJson = """{"q":"test"}""",
+                            searchable = false
+                        ),
+                        CoreChatMessage(
+                            role = ChatMessage.ROLE_TOOL,
+                            content = "tool-out",
+                            kind = CoreChatMessageKind.TOOL_RESULT,
+                            turnId = "turn-partial",
+                            toolCallId = "call-1",
+                            toolName = "WebSearchTool",
+                            searchable = false
+                        ),
+                        CoreChatMessage(
+                            role = ChatMessage.ROLE_ASSISTANT,
+                            content = "Final reply",
+                            turnId = "turn-partial"
+                        )
+                    )
+                )
+            )
+        )
+
+        viewModel.initialize(apiKeyStore, repository, realStore)
+        testScheduler.advanceUntilIdle()
+
+        // Allow 1st record (user message) to commit, fail on 2nd record (tool call).
+        appendCount = 0
+        failOnAppendNumber = 2
+        viewModel.sendMessage("Multi-step prompt")
+        testScheduler.advanceUntilIdle()
+
+        assertEquals("Storage full mid-turn", viewModel.saveError.value)
+        // Confirm the user record was already committed before failure.
+        assertEquals(listOf("Multi-step prompt"), realStore.loadMessages(firstChat.id).map { it.content })
+
+        // Restore writes, switch chats, and reopen the first chat.
+        failOnAppendNumber = null
+        viewModel.selectConversation(secondChat.id)
+        testScheduler.advanceUntilIdle()
+        viewModel.selectConversation(firstChat.id)
+        testScheduler.advanceUntilIdle()
+
+        // Every record persisted exactly once on disk and in reopened UI.
+        val freshStore = FileConversationStore(FileChatHistoryStorage(rootDir), ObjectMapper(), MemoryConversationIndex(), testDispatcher)
+        val stored = freshStore.loadMessages(firstChat.id)
+        assertEquals(
+            listOf("Multi-step prompt", """{"q":"test"}""", "tool-out", "Final reply"),
+            stored.map { it.content }
+        )
+        assertEquals(listOf("Multi-step prompt", "Final reply"), viewModel.messages.value.orEmpty().map { it.content })
+        val traces = viewModel.messages.value.orEmpty().last().traceItems
+        assertEquals(2, traces.size)
+        assertEquals("""{"q":"test"}""", traces.single { it.kind == UiTraceKind.TOOL_CALL }.content)
+        assertEquals("tool-out", traces.single { it.kind == UiTraceKind.TOOL_RESULT }.content)
+    }
 }

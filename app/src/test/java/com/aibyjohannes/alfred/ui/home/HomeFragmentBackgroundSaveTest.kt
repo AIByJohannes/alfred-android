@@ -278,6 +278,21 @@ class HomeFragmentBackgroundSaveTest {
         val expectedSnackbar = activity.getString(R.string.chat_save_failed, "SD card disconnected")
         val snackbarTexts = findAllTextViews(activity.window.decorView).map { it.text.toString() }
         assertTrue("Expected snackbar '$expectedSnackbar' in $snackbarTexts", expectedSnackbar in snackbarTexts)
+
+        // Restore writes and tap the Snackbar Retry action to recover without disturbing the draft.
+        var retried = false
+        coEvery { conversationStore.appendMessages(any(), any()) } coAnswers {
+            retried = true
+        }
+        val retryAction = activity.window.decorView.findViewById<View>(com.google.android.material.R.id.snackbar_action)
+        assertTrue(retryAction != null)
+        retryAction.performClick()
+        settleAll()
+
+        assertTrue("Expected Retry action to flush the unsaved turn", retried)
+        assertNull(viewModel.saveError.value)
+        assertEquals("Keep my unsent draft", messageInput.text.toString())
+        assertEquals(listOf("Initial prompt", "Completed reply"), viewModel.messages.value.orEmpty().map { it.content })
     }
 
     private fun findAllTextViews(root: View): List<TextView> {

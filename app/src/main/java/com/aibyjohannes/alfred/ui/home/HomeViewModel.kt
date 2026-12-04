@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 enum class RenderMode {
     PLAIN,
@@ -50,7 +51,8 @@ data class UiChatMessage(
     val isStreaming: Boolean = false,
     val renderMode: RenderMode = RenderMode.MARKDOWN,
     val showTypingDots: Boolean = false,
-    val traceItems: List<UiTraceItem> = emptyList()
+    val traceItems: List<UiTraceItem> = emptyList(),
+    val requestContent: String? = null
 )
 
 enum class UiTraceKind {
@@ -112,6 +114,7 @@ class HomeViewModel internal constructor(
     private val navigationJobs = mutableSetOf<Job>()
     private val saveMutex = Mutex()
     private val pendingSaveJobs = mutableListOf<Job>()
+    private val unsavedTurns = mutableListOf<PendingTurnSave>()
     private var reconciliationJob: Job? = null
 
     private var nextUserQuestionId = 1L
@@ -199,6 +202,11 @@ class HomeViewModel internal constructor(
         val nextMessageId: Long
     )
 
+    private data class PendingTurnSave(
+        val conversationId: String,
+        val drafts: List<ConversationMessageDraft>
+    )
+
     fun initialize(
         apiKeyStore: ApiKeyStore,
         repository: ChatRepository,
@@ -236,6 +244,7 @@ class HomeViewModel internal constructor(
             listOfNotNull(reconciliationJob, conversationsJob, chatJob)
         navigationJobs.clear()
         pendingSaveJobs.clear()
+        unsavedTurns.clear()
         obsoleteJobs.forEach { it.cancel() }
         conversationsJob = null
         chatJob = null
@@ -314,6 +323,12 @@ class HomeViewModel internal constructor(
         _saveError.value = null
     }
 
+    fun retryPendingSaves() {
+        val store = conversationStore ?: return
+        if (replacingHistory || unsavedTurns.isEmpty()) return
+        launchPendingSaveFlush(store, historyGeneration)
+    }
+
     suspend fun transcribeAudio(audioFile: java.io.File): Result<String> {
         val repo = repository ?: return Result.failure(Exception("Repository not initialized"))
         return repo.transcribeAudio(audioFile)
@@ -351,22 +366,26 @@ class HomeViewModel internal constructor(
         val failedMsg = currentList[index]
         if (!failedMsg.isError) return
 
-        var userMsgContent = ""
+        var userMsg: UiChatMessage? = null
         var userMsgIndex = -1
         for (i in index - 1 downTo 0) {
             if (currentList[i].isUser) {
-                userMsgContent = currentList[i].content
+                userMsg = currentList[i]
                 userMsgIndex = i
                 break
             }
         }
-        if (userMsgContent.isBlank()) return
+        val resolvedUserMsg = userMsg ?: return
+        if (resolvedUserMsg.content.isBlank()) return
         if (userMsgIndex >= 0) {
             currentList.removeAt(index)
             currentList.removeAt(userMsgIndex)
             _messages.value = currentList
         }
-        sendMessage(userMsgContent)
+        sendMessage(
+            userInput = resolvedUserMsg.content,
+            requestInput = resolvedUserMsg.requestContent ?: resolvedUserMsg.content
+        )
     }
 
     fun selectUserQuestionOption(id: Long, value: String) {
@@ -430,7 +449,8 @@ class HomeViewModel internal constructor(
             UiChatMessage(
                 id = userMessageId,
                 content = userInput,
-                isUser = true
+                isUser = true,
+                requestContent = requestInput.takeIf { it != userInput }
             )
         )
 
@@ -506,6 +526,7 @@ class HomeViewModel internal constructor(
 
             try {
                 awaitPendingSaves(generation)
+                recoverUnsavedTurns(store, generation)
                 currentCoroutineContext().ensureActive()
                 if (generation != historyGeneration) return@launch
                 repo.streamMessage(
@@ -703,7 +724,8 @@ class HomeViewModel internal constructor(
                                     reasoningSummary = it.reasoningSummary,
                                     encryptedReasoning = it.encryptedReasoning,
                                     includeInPrompt = it.includeInPrompt,
-                                    searchable = it.searchable
+                                    searchable = it.searchable,
+                                    eventId = UUID.randomUUID().toString()
                                 )
                             }
                             activityCallback?.invoke()
@@ -856,6 +878,7 @@ class HomeViewModel internal constructor(
         val generation = historyGeneration
         val job = launchNavigation(
             errorPrefix = "Couldn't delete the conversation",
+            skipSaveRecoveryForConversationId = conversationId,
             beforeStart = {
                 _deletingConversationIds.value = _deletingConversationIds.value.orEmpty() + conversationId
             }
@@ -864,6 +887,7 @@ class HomeViewModel internal constructor(
             store.deleteConversation(conversationId)
             currentCoroutineContext().ensureActive()
             if (generation != historyGeneration) return@launchNavigation
+            unsavedTurns.removeAll { it.conversationId == conversationId }
             if (deletingActive) {
                 // The old context is no longer sendable, even if loading its survivor fails.
                 conversationReady = false
@@ -1044,26 +1068,20 @@ class HomeViewModel internal constructor(
         drafts: List<ConversationMessageDraft>,
         generation: Long
     ) {
-        if (drafts.isEmpty()) return
+        if (drafts.isEmpty() || generation != historyGeneration) return
+        unsavedTurns.add(PendingTurnSave(conversationId, drafts))
+        launchPendingSaveFlush(store, generation)
+    }
+
+    private fun launchPendingSaveFlush(store: ConversationStore, generation: Long) {
         lateinit var saveJob: Job
         saveJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             saveMutex.withLock {
                 currentCoroutineContext().ensureActive()
                 if (generation != historyGeneration) return@withLock
-                try {
-                    withContext(saveDispatcher) {
-                        store.appendMessages(
-                            conversationId = conversationId,
-                            messages = drafts
-                        )
-                    }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    if (generation == historyGeneration) {
-                        reportSaveError(error)
-                    }
+                val error = flushUnsavedTurns(store, generation)
+                if (error != null && generation == historyGeneration) {
+                    reportSaveError(error)
                 }
             }
         }
@@ -1074,6 +1092,54 @@ class HomeViewModel internal constructor(
             }
         }
         saveJob.start()
+    }
+
+    private suspend fun recoverUnsavedTurns(
+        store: ConversationStore,
+        generation: Long,
+        skipConversationId: String? = null
+    ) {
+        if (generation != historyGeneration || unsavedTurns.isEmpty()) return
+        saveMutex.withLock {
+            currentCoroutineContext().ensureActive()
+            if (generation != historyGeneration) return@withLock
+            val error = flushUnsavedTurns(store, generation, skipConversationId)
+            if (error != null && generation == historyGeneration) {
+                reportSaveError(error)
+            }
+        }
+    }
+
+    private suspend fun flushUnsavedTurns(
+        store: ConversationStore,
+        generation: Long,
+        skipConversationId: String? = null
+    ): Exception? {
+        var index = 0
+        while (generation == historyGeneration && index < unsavedTurns.size) {
+            val next = unsavedTurns[index]
+            if (skipConversationId != null && next.conversationId == skipConversationId) {
+                index++
+                continue
+            }
+            try {
+                withContext(saveDispatcher) {
+                    store.appendMessages(
+                        conversationId = next.conversationId,
+                        messages = next.drafts
+                    )
+                }
+                currentCoroutineContext().ensureActive()
+                if (generation != historyGeneration) return null
+                unsavedTurns.removeAt(index)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                return error
+            }
+        }
+        return null
     }
 
     private suspend fun awaitPendingSaves(generation: Long) {
@@ -1101,6 +1167,7 @@ class HomeViewModel internal constructor(
     private fun launchNavigation(
         errorPrefix: String? = null,
         previousState: NavigationState? = null,
+        skipSaveRecoveryForConversationId: String? = null,
         beforeStart: (() -> Unit)? = null,
         block: suspend (ConversationStore) -> Unit
     ): Job? {
@@ -1115,6 +1182,7 @@ class HomeViewModel internal constructor(
                 if (generation != historyGeneration) return@withLock
                 currentCoroutineContext().ensureActive()
                 awaitPendingSaves(generation)
+                recoverUnsavedTurns(store, generation, skipSaveRecoveryForConversationId)
                 if (generation != historyGeneration) return@withLock
                 currentCoroutineContext().ensureActive()
                 val previous = previousState ?: captureNavigationState()
