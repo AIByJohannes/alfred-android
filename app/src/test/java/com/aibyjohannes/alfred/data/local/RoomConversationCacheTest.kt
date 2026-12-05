@@ -226,6 +226,30 @@ class RoomConversationCacheTest {
         } finally { database.close() }
     }
 
+    @Test
+    fun `getOrCreateEmptyConversation reuses empty chat from warm Room cache across reopen`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val database = Room.inMemoryDatabaseBuilder(context, ConversationIndexDatabase::class.java).build()
+        try {
+            val storage = FileChatHistoryStorage(temporaryFolder.newFolder())
+            val original = FileConversationStore(storage, ObjectMapper(), RoomConversationIndex(database))
+            val existingEmpty = original.createConversation()
+            val populated = original.createConversation()
+            original.appendMessage(populated.id, "user", "Already started")
+
+            val reopened = FileConversationStore(storage, ObjectMapper(), RoomConversationIndex(database))
+            val reused = reopened.getOrCreateEmptyConversation()
+            assertEquals(existingEmpty.id, reused.id)
+            assertEquals(2, reopened.listConversations().size)
+
+            // Once the reused chat receives a message, requesting an empty chat creates a new one.
+            reopened.appendMessage(reused.id, "user", "Now populated")
+            val created = reopened.getOrCreateEmptyConversation()
+            assertTrue(created.id != existingEmpty.id && created.id != populated.id)
+            assertEquals(3, reopened.listConversations().size)
+        } finally { database.close() }
+    }
+
     private class ReadCountingStorage(private val delegate: ChatHistoryStorage) : ChatHistoryStorage by delegate {
         val reads = mutableListOf<List<String>>()
         override fun readText(path: List<String>): StorageReadResult { reads += path; return delegate.readText(path) }

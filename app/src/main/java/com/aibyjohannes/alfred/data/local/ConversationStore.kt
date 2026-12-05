@@ -63,6 +63,7 @@ interface ConversationStore {
 
     // Conversation Operations (scoped to active workspace)
     suspend fun getOrCreateActiveConversation(): ConversationSummary
+    suspend fun getOrCreateEmptyConversation(): ConversationSummary = createConversation()
     suspend fun listConversations(): List<ConversationSummary>
     fun observeConversations(workspaceId: String): Flow<List<ConversationSummary>>
     suspend fun createConversation(): ConversationSummary

@@ -926,7 +926,7 @@ class HomeViewModel internal constructor(
             previousState = previous,
             beforeStart = { _messages.value = emptyList() }
         ) { store ->
-            stageActiveContext(store, conversation = store.createConversation())
+            stageActiveContext(store, conversation = store.getOrCreateEmptyConversation())
         }
     }
 
@@ -1243,7 +1243,7 @@ class HomeViewModel internal constructor(
         val activeWorkspace = workspace ?: store.getOrCreateActiveWorkspace()
         val workspaces = store.listWorkspaces().map { UiWorkspace(it.id, it.name) }
         val activeConversation = conversation ?: if (startWithNewConversation) {
-            store.createConversation()
+            store.getOrCreateEmptyConversation()
         } else {
             store.getOrCreateActiveConversation()
         }

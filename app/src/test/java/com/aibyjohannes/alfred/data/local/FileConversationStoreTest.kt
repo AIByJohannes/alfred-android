@@ -445,6 +445,33 @@ class FileConversationStoreTest {
         assertTrue(flow.first().isEmpty())
     }
 
+    @Test
+    fun `getOrCreateEmptyConversation reuses existing empty chat and skips externally modified files`() = runTest {
+        val root = temporaryFolder.newFolder()
+        val storage = FileChatHistoryStorage(root)
+        val store = FileConversationStore(storage, ObjectMapper(), MemoryConversationIndex())
+        val firstEmpty = store.getOrCreateActiveConversation()
+        val secondEmpty = store.createConversation()
+        val populated = store.createConversation()
+        store.appendMessage(populated.id, "user", "Populated chat")
+
+        // Reuses existing empty chat instead of allocating a fourth conversation.
+        val reused = store.getOrCreateEmptyConversation()
+        assertTrue(reused.id == firstEmpty.id || reused.id == secondEmpty.id)
+        assertEquals(3, store.listConversations().size)
+
+        // Externally populate the reused chat on disk without going through this store,
+        // and delete the other empty chat on disk: store must verify and allocate a fresh empty chat.
+        val otherEmptyId = if (reused.id == firstEmpty.id) secondEmpty.id else firstEmpty.id
+        val external = FileConversationStore(FileChatHistoryStorage(root), ObjectMapper(), MemoryConversationIndex())
+        external.appendMessage(reused.id, "user", "Synced from another device")
+        external.deleteConversation(otherEmptyId)
+
+        val fresh = store.getOrCreateEmptyConversation()
+        assertTrue(fresh.id != reused.id && fresh.id != otherEmptyId && fresh.id != populated.id)
+        assertTrue(store.loadMessages(fresh.id).isEmpty())
+    }
+
     private fun StoredChatMessage.toDraft() = ConversationMessageDraft(
         role, content, kind, turnId, toolCallId, toolName, toolArgumentsJson, isError,
         reasoningText, reasoningSummary, encryptedReasoning, includeInPrompt, searchable

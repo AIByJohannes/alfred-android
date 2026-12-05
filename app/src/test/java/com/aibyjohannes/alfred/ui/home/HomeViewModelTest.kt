@@ -105,7 +105,7 @@ class HomeViewModelTest {
         seedRemoteNavigation()
         testScheduler.advanceUntilIdle()
         val release = CompletableDeferred<Unit>()
-        coEvery { conversationStore.createConversation() } coAnswers {
+        coEvery { conversationStore.getOrCreateEmptyConversation() } coAnswers {
             release.await()
             ConversationSummary("new", null, 2L)
         }
@@ -130,7 +130,7 @@ class HomeViewModelTest {
     fun `failed New Chat preserves current messages and clears the navigation guard`() = runTest {
         seedRemoteNavigation()
         testScheduler.advanceUntilIdle()
-        coEvery { conversationStore.createConversation() } throws IllegalStateException("disk unavailable")
+        coEvery { conversationStore.getOrCreateEmptyConversation() } throws IllegalStateException("disk unavailable")
 
         viewModel.requestNewChat()
         testScheduler.advanceUntilIdle()
@@ -632,7 +632,7 @@ class HomeViewModelTest {
     fun `new chat creation failure restores history and real persistent selection`() = runTest {
         seedNavigation()
         val creation = CompletableDeferred<ConversationSummary>()
-        coEvery { conversationStore.createConversation() } coAnswers { creation.await() }
+        coEvery { conversationStore.getOrCreateEmptyConversation() } coAnswers { creation.await() }
         viewModel.initialize(apiKeyStore, repository, conversationStore)
         testScheduler.runCurrent()
         val before = viewModel.messages.value
@@ -823,7 +823,7 @@ class HomeViewModelTest {
     fun `new chat load failure restores immediately cleared history and previous selection`() = runTest {
         seedNavigation()
         val failure = CompletableDeferred<List<StoredChatMessage>>()
-        coEvery { conversationStore.createConversation() } returns ConversationSummary("new", null, 2L)
+        coEvery { conversationStore.getOrCreateEmptyConversation() } returns ConversationSummary("new", null, 2L)
         coEvery { conversationStore.loadMessages("new") } coAnswers { failure.await() }
         viewModel.initialize(apiKeyStore, repository, conversationStore)
         testScheduler.runCurrent()
@@ -959,7 +959,7 @@ class HomeViewModelTest {
         testScheduler.runCurrent()
         val replacement: ConversationStore = mockk(relaxed = true)
         seedNavigation(replacement, "replacement", "replacement-ws")
-        coEvery { replacement.createConversation() } returns ConversationSummary("replacement", null, 2L)
+        coEvery { replacement.getOrCreateEmptyConversation() } returns ConversationSummary("replacement", null, 2L)
         coEvery { replacement.loadMessages("replacement") } throws IllegalStateException("replacement unavailable")
         viewModel.initialize(apiKeyStore, repository, replacement, startWithNewConversation = true)
         testScheduler.advanceUntilIdle()
@@ -971,7 +971,7 @@ class HomeViewModelTest {
         assertEquals("replacement", viewModel.activeConversationId.value)
         assertEquals("recovered root", viewModel.messages.value.orEmpty().single().content)
         assertEquals(null, viewModel.storageError.value)
-        coVerify(exactly = 1) { replacement.createConversation() }
+        coVerify(exactly = 1) { replacement.getOrCreateEmptyConversation() }
         coVerify(exactly = 1) { conversationStore.loadMessages("old") }
     }
 
@@ -1094,7 +1094,7 @@ class HomeViewModelTest {
         seedNavigation()
         val creation = CompletableDeferred<ConversationSummary>()
         val loading = CompletableDeferred<List<StoredChatMessage>>()
-        coEvery { conversationStore.createConversation() } coAnswers { creation.await() }
+        coEvery { conversationStore.getOrCreateEmptyConversation() } coAnswers { creation.await() }
         coEvery { conversationStore.loadMessages("new") } coAnswers { loading.await() }
         viewModel.initialize(apiKeyStore, repository, conversationStore)
         testScheduler.runCurrent()
@@ -1113,7 +1113,7 @@ class HomeViewModelTest {
         loading.complete(emptyList())
         testScheduler.advanceUntilIdle()
 
-        coVerify(exactly = 1) { conversationStore.createConversation() }
+        coVerify(exactly = 1) { conversationStore.getOrCreateEmptyConversation() }
         assertEquals("new", viewModel.activeConversationId.value)
         assertFalse(viewModel.isConversationLoading.value == true)
         viewModel.sendMessage("ready")
@@ -1126,7 +1126,7 @@ class HomeViewModelTest {
         seedNavigation()
         val creation = CompletableDeferred<ConversationSummary>()
         val selectedMessages = CompletableDeferred<List<StoredChatMessage>>()
-        coEvery { conversationStore.createConversation() } coAnswers { creation.await() }
+        coEvery { conversationStore.getOrCreateEmptyConversation() } coAnswers { creation.await() }
         coEvery { conversationStore.loadMessages("new") } returns emptyList()
         coEvery { conversationStore.switchActiveConversation("selected") } returns ConversationSummary("selected", "Selected", 3L)
         coEvery { conversationStore.loadMessages("selected") } coAnswers { selectedMessages.await() }
@@ -1142,7 +1142,7 @@ class HomeViewModelTest {
         testScheduler.runCurrent()
         assertEquals(true, viewModel.isConversationLoading.value)
         coVerifyOrder {
-            conversationStore.createConversation()
+            conversationStore.getOrCreateEmptyConversation()
             conversationStore.loadMessages("new")
             conversationStore.switchActiveConversation("selected")
             conversationStore.loadMessages("selected")
@@ -1226,7 +1226,7 @@ class HomeViewModelTest {
         coEvery { conversationStore.loadMessages("1") } returns listOf(
             StoredChatMessage(id = 1L, role = "user", content = "Hello")
         )
-        coEvery { conversationStore.createConversation() } returns newConversation
+        coEvery { conversationStore.getOrCreateEmptyConversation() } returns newConversation
         coEvery { conversationStore.loadMessages("2") } returns emptyList()
         coEvery { conversationStore.listConversations() } returns listOf(initialConversation, newConversation)
 
@@ -1238,7 +1238,7 @@ class HomeViewModelTest {
         testScheduler.advanceUntilIdle()
 
         // Assert
-        coVerify(exactly = 1) { conversationStore.createConversation() }
+        coVerify(exactly = 1) { conversationStore.getOrCreateEmptyConversation() }
     }
 
     @Test
@@ -1259,7 +1259,7 @@ class HomeViewModelTest {
         every { apiKeyStore.hasApiKey() } returns true
         coEvery { conversationStore.getOrCreateActiveWorkspace() } returns workspace
         coEvery { conversationStore.listWorkspaces() } returns listOf(workspace)
-        coEvery { conversationStore.createConversation() } returns newConversation
+        coEvery { conversationStore.getOrCreateEmptyConversation() } returns newConversation
         coEvery { conversationStore.loadMessages("new") } returns emptyList()
         coEvery { conversationStore.listConversations() } returns listOf(newConversation)
 
@@ -1271,7 +1271,7 @@ class HomeViewModelTest {
         )
         testScheduler.advanceUntilIdle()
 
-        coVerify(exactly = 1) { conversationStore.createConversation() }
+        coVerify(exactly = 1) { conversationStore.getOrCreateEmptyConversation() }
         coVerify(exactly = 0) { conversationStore.getOrCreateActiveConversation() }
         assertEquals("new", viewModel.activeConversationId.value)
     }
@@ -1286,7 +1286,7 @@ class HomeViewModelTest {
         every { apiKeyStore.loadModel() } returns "google/gemini-3.1-flash-lite-preview"
         coEvery { conversationStore.getOrCreateActiveConversation() } returns initialConversation
         coEvery { conversationStore.loadMessages("1") } returns emptyList()
-        coEvery { conversationStore.createConversation() } returns newConversation
+        coEvery { conversationStore.getOrCreateEmptyConversation() } returns newConversation
         coEvery { conversationStore.loadMessages("2") } returns emptyList()
         coEvery { conversationStore.listConversations() } returns listOf(initialConversation)
 
@@ -1298,7 +1298,7 @@ class HomeViewModelTest {
         testScheduler.advanceUntilIdle()
 
         // Assert
-        coVerify(exactly = 0) { conversationStore.createConversation() }
+        coVerify(exactly = 0) { conversationStore.getOrCreateEmptyConversation() }
     }
 
     @Test
@@ -1315,7 +1315,7 @@ class HomeViewModelTest {
             StoredChatMessage(id = 1L, role = ChatMessage.ROLE_USER, content = "Hello")
         )
         coEvery { conversationStore.loadMessages("2") } returns emptyList()
-        coEvery { conversationStore.createConversation() } coAnswers {
+        coEvery { conversationStore.getOrCreateEmptyConversation() } coAnswers {
             createCalls++
             if (createCalls == 1) {
                 firstCreateStarted.complete(Unit)
@@ -1335,7 +1335,7 @@ class HomeViewModelTest {
         releaseFirstCreate.complete(Unit)
         testScheduler.advanceUntilIdle()
 
-        coVerify(exactly = 1) { conversationStore.createConversation() }
+        coVerify(exactly = 1) { conversationStore.getOrCreateEmptyConversation() }
     }
 
     @Test
@@ -1356,7 +1356,7 @@ class HomeViewModelTest {
         viewModel.requestNewChat()
         testScheduler.runCurrent()
 
-        coVerify(exactly = 0) { conversationStore.createConversation() }
+        coVerify(exactly = 0) { conversationStore.getOrCreateEmptyConversation() }
     }
 
     @Test
@@ -2326,7 +2326,7 @@ class HomeViewModelTest {
         testScheduler.advanceUntilIdle()
         assertEquals(2, viewModel.messages.value.orEmpty().size)
 
-        coEvery { conversationStore.createConversation() } returns newConversation
+        coEvery { conversationStore.getOrCreateEmptyConversation() } returns newConversation
         coEvery { conversationStore.loadMessages("2") } returns emptyList()
         coEvery { conversationStore.listConversations() } returns listOf(activeConversation, newConversation)
 
@@ -2334,7 +2334,7 @@ class HomeViewModelTest {
         testScheduler.advanceUntilIdle()
 
         coVerify(exactly = 0) { conversationStore.deleteConversation(any()) }
-        coVerify(exactly = 1) { conversationStore.createConversation() }
+        coVerify(exactly = 1) { conversationStore.getOrCreateEmptyConversation() }
         assertTrue(viewModel.messages.value.orEmpty().isEmpty())
     }
 
@@ -2667,9 +2667,9 @@ class HomeViewModelTest {
                 return realStore.switchActiveWorkspace(workspaceId)
             }
 
-            override suspend fun createConversation(): ConversationSummary {
+            override suspend fun getOrCreateEmptyConversation(): ConversationSummary {
                 events += "create-chat"
-                return realStore.createConversation()
+                return realStore.getOrCreateEmptyConversation()
             }
         }
 
@@ -3116,5 +3116,64 @@ class HomeViewModelTest {
         assertEquals(personal.id, viewModel.activeWorkspaceId.value)
         assertEquals(personalChat.id, viewModel.activeConversationId.value)
         assertEquals(listOf("Personal note"), viewModel.messages.value.orEmpty().map { it.content })
+    }
+
+    @Test
+    fun `requestNewChat reuses existing empty chat in active workspace without creating duplicates`() = runTest {
+        val rootDir = java.nio.file.Files.createTempDirectory("alfred-reuse-empty-chat").toFile()
+        val store = FileConversationStore(FileChatHistoryStorage(rootDir), ObjectMapper(), MemoryConversationIndex(), testDispatcher)
+        val personal = store.getOrCreateActiveWorkspace()
+        val existingEmpty = store.getOrCreateActiveConversation()
+        val populated = store.createConversation()
+        store.appendMessage(populated.id, ChatMessage.ROLE_USER, "Existing message")
+        val work = store.createWorkspace("Work")
+        val workEmpty = store.createConversation()
+        store.switchActiveWorkspace(personal.id)
+        store.switchActiveConversation(populated.id)
+
+        viewModel.initialize(apiKeyStore, repository, store)
+        testScheduler.advanceUntilIdle()
+        assertEquals(populated.id, viewModel.activeConversationId.value)
+
+        viewModel.requestNewChat()
+        testScheduler.advanceUntilIdle()
+        assertEquals(existingEmpty.id, viewModel.activeConversationId.value)
+        assertTrue(viewModel.messages.value.orEmpty().isEmpty())
+        assertEquals(setOf(existingEmpty.id, populated.id), store.listConversations().map { it.id }.toSet())
+
+        // Tapping New Chat again while already on the empty chat creates nothing.
+        viewModel.requestNewChat()
+        testScheduler.advanceUntilIdle()
+        assertEquals(existingEmpty.id, viewModel.activeConversationId.value)
+        assertEquals(2, store.listConversations().size)
+
+        // Switching to populated chat and requesting New Chat again still reuses the same empty chat.
+        viewModel.selectConversation(populated.id)
+        testScheduler.advanceUntilIdle()
+        viewModel.requestNewChat()
+        testScheduler.advanceUntilIdle()
+        assertEquals(existingEmpty.id, viewModel.activeConversationId.value)
+        assertEquals(2, store.listConversations().size)
+
+        // Switching to Work workspace keeps its own empty chat isolated.
+        viewModel.switchWorkspace(work.id)
+        testScheduler.advanceUntilIdle()
+        assertEquals(workEmpty.id, viewModel.activeConversationId.value)
+    }
+
+    @Test
+    fun `cold start with startWithNewConversation reuses existing empty chat instead of creating duplicate`() = runTest {
+        val rootDir = java.nio.file.Files.createTempDirectory("alfred-cold-reuse-empty-chat").toFile()
+        val store = FileConversationStore(FileChatHistoryStorage(rootDir), ObjectMapper(), MemoryConversationIndex(), testDispatcher)
+        val existingEmpty = store.getOrCreateActiveConversation()
+        val populated = store.createConversation()
+        store.appendMessage(populated.id, ChatMessage.ROLE_USER, "Non-empty chat")
+
+        viewModel.initialize(apiKeyStore, repository, store, startWithNewConversation = true)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(existingEmpty.id, viewModel.activeConversationId.value)
+        assertTrue(viewModel.messages.value.orEmpty().isEmpty())
+        assertEquals(setOf(existingEmpty.id, populated.id), store.listConversations().map { it.id }.toSet())
     }
 }

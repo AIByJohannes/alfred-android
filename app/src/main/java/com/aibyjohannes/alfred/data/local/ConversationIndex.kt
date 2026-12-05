@@ -76,6 +76,7 @@ internal interface ConversationIndex {
     suspend fun setActiveWorkspaceId(id: String?)
     suspend fun activeConversationId(workspaceId: String): String?
     suspend fun setActiveConversationId(workspaceId: String, id: String?)
+    suspend fun emptyConversationIds(workspaceId: String): List<String>
     fun observeWorkspaces(): Flow<List<WorkspaceSummary>>
     fun observeConversations(workspaceId: String): Flow<List<ConversationSummary>>
 }
@@ -151,6 +152,16 @@ internal interface ConversationIndexDao {
     fun observeWorkspaces(): Flow<List<WorkspaceCacheEntity>>
     @Query("SELECT * FROM conversations WHERE workspaceId = :workspaceId AND deleted = 0 ORDER BY updatedAtEpochMs DESC")
     fun observeConversations(workspaceId: String): Flow<List<ConversationCacheEntity>>
+    @Query(
+        """
+        SELECT c.id FROM conversations c
+        WHERE c.workspaceId = :workspaceId
+          AND c.deleted = 0
+          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversationId = c.id)
+        ORDER BY c.updatedAtEpochMs DESC
+        """
+    )
+    suspend fun emptyConversationIds(workspaceId: String): List<String>
 }
 
 @Database(
@@ -231,6 +242,9 @@ internal class RoomConversationIndex(
     override suspend fun setActiveConversationId(workspaceId: String, id: String?) =
         setSelection(activeConversationKey(workspaceId), id)
 
+    override suspend fun emptyConversationIds(workspaceId: String): List<String> =
+        dao.emptyConversationIds(workspaceId)
+
     override fun observeWorkspaces(): Flow<List<WorkspaceSummary>> = dao.observeWorkspaces().map { rows ->
         rows.map { WorkspaceSummary(it.id, it.name) }
     }
@@ -300,6 +314,11 @@ internal class MemoryConversationIndex : ConversationIndex {
     override suspend fun setActiveConversationId(workspaceId: String, id: String?) {
         if (id == null) activeConversations.remove(workspaceId) else activeConversations[workspaceId] = id
     }
+    override suspend fun emptyConversationIds(workspaceId: String): List<String> =
+        snapshot.conversations
+            .filter { it.workspaceId == workspaceId && !it.deleted && it.messages.isEmpty() }
+            .sortedByDescending { it.updatedAtEpochMs }
+            .map { it.id }
     override fun observeWorkspaces(): Flow<List<WorkspaceSummary>> = workspaceFlow
     override fun observeConversations(workspaceId: String): Flow<List<ConversationSummary>> =
         conversationFlows.getOrPut(workspaceId) { MutableStateFlow(emptyList()) }

@@ -130,6 +130,40 @@ class FileConversationStore internal constructor(
         createConversationInternal(workspace)
     }
 
+    override suspend fun getOrCreateEmptyConversation(): ConversationSummary = withStoreLock {
+        var snapshot = ensureWorkspace(loadSnapshot())
+        val workspace = resolveActiveWorkspace(snapshot)
+        val activeId = index.activeConversationId(workspace.id)
+        val emptyIds = index.emptyConversationIds(workspace.id).toSet()
+        val candidates = snapshot.activeConversations(workspace.id)
+            .filter { it.id in emptyIds }
+            .sortedWith(
+                compareByDescending<IndexedConversation> { it.id == activeId }
+                    .thenByDescending { it.updatedAtEpochMs }
+            )
+        // Verify on disk so externally deleted or populated files are never treated as empty.
+        for (candidate in candidates) {
+            val path = candidate.filePath
+            val refreshed = when (val result = storage.readText(path)) {
+                is StorageReadResult.Found -> parseConversation(path, result.text)
+                StorageReadResult.Missing -> candidate.copy(deleted = true, messages = emptyList(), messagesLoaded = false)
+            }
+            check(refreshed.id == candidate.id && refreshed.workspaceId == workspace.id) {
+                "Conversation file identity changed: ${path.last()}"
+            }
+            if (refreshed != candidate) {
+                beginFileChange(path)
+                snapshot = cacheConversation(refreshed, snapshot, retainMessages = true)
+                publishSnapshot(snapshot)
+            }
+            if (!refreshed.deleted && refreshed.messages.isEmpty()) {
+                index.setActiveConversationId(workspace.id, refreshed.id)
+                return@withStoreLock refreshed.toSummary()
+            }
+        }
+        createConversationInternal(workspace)
+    }
+
     override suspend fun listConversations(): List<ConversationSummary> = withStoreLock {
         val snapshot = ensureWorkspace(loadSnapshot())
         val workspace = resolveActiveWorkspace(snapshot)
