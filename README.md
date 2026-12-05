@@ -17,9 +17,9 @@ Android phone, see [Wireless APK Deployment](docs/developer-setup-notes.md#4-wir
 
 ## Chat Models
 
-The shipped remote chat choices are GPT-6 Luna (`openai/gpt-6-luna`, default) and DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash`). GPT requests include DeepSeek as the fallback; selecting DeepSeek directly does not add a fallback.
+The shipped remote chat choices are GLM 5.3 Flash (`z-ai/glm-5.3-flash`, default), GPT-6 Luna (`openai/gpt-6-luna`), and DeepSeek V4.1 Flash (`deepseek/deepseek-v4.1-flash`). GLM 5.3 Flash requests include GPT-6 Luna and DeepSeek V4.1 Flash as ordered fallbacks, GPT-6 Luna requests include DeepSeek V4.1 Flash as the fallback, and selecting DeepSeek V4.1 Flash directly does not add a fallback.
 
-Saved GPT-5.6 Luna selections migrate to GPT-6 Luna, and DeepSeek V4 Flash selections migrate to V4.1 Flash. Retired Gemma, Qwen, free-router, and Ternary Bonsai choices migrate to GPT-6 Luna. Custom API model IDs remain supported.
+Existing saved GPT-6 Luna and DeepSeek V4.1 Flash preferences are preserved. Saved GPT-5.6 Luna selections migrate to GPT-6 Luna, DeepSeek V4 Flash selections migrate to V4.1 Flash, and retired Gemma, Qwen, free-router, and Ternary Bonsai choices migrate to GLM 5.3 Flash. Custom API model IDs remain supported.
 
 ## Chat History Storage
 

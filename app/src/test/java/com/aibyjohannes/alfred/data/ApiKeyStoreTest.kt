@@ -85,7 +85,10 @@ class ApiKeyStoreTest {
 
     @Test
     fun `chat model defaults and custom selection round trip`() {
-        assertEquals("openai/gpt-6-luna", apiKeyStore.loadModel())
+        assertEquals("z-ai/glm-5.3-flash", apiKeyStore.loadModel())
+
+        apiKeyStore.saveModel("   ")
+        assertEquals("z-ai/glm-5.3-flash", apiKeyStore.loadModel())
 
         apiKeyStore.saveModel("  custom-model  ")
 
@@ -115,15 +118,16 @@ class ApiKeyStoreTest {
         mapOf(
             "openai/gpt-5.6-luna" to "openai/gpt-6-luna",
             "deepseek/deepseek-v4-flash" to "deepseek/deepseek-v4.1-flash",
-            "google/gemma-4-31b-it" to "openai/gpt-6-luna",
-            "google/gemma-4-26b-a4b-it" to "openai/gpt-6-luna",
-            "qwen/qwen3-next-80b-a3b-instruct" to "openai/gpt-6-luna",
-            "google/gemma-4-31b-it:free" to "openai/gpt-6-luna",
-            "google/gemma-4-26b-a4b-it:free" to "openai/gpt-6-luna",
-            "qwen/qwen3-next-80b-a3b-instruct:free" to "openai/gpt-6-luna",
-            "openrouter/free" to "openai/gpt-6-luna",
-            "together/Prism-ML/Ternary-Bonsai-27B" to "openai/gpt-6-luna",
+            "google/gemma-4-31b-it" to "z-ai/glm-5.3-flash",
+            "google/gemma-4-26b-a4b-it" to "z-ai/glm-5.3-flash",
+            "qwen/qwen3-next-80b-a3b-instruct" to "z-ai/glm-5.3-flash",
+            "google/gemma-4-31b-it:free" to "z-ai/glm-5.3-flash",
+            "google/gemma-4-26b-a4b-it:free" to "z-ai/glm-5.3-flash",
+            "qwen/qwen3-next-80b-a3b-instruct:free" to "z-ai/glm-5.3-flash",
+            "openrouter/free" to "z-ai/glm-5.3-flash",
+            "together/Prism-ML/Ternary-Bonsai-27B" to "z-ai/glm-5.3-flash",
             "  deepseek/deepseek-v4-flash  " to "deepseek/deepseek-v4.1-flash",
+            "  z-ai/glm-5.3-flash  " to "z-ai/glm-5.3-flash",
             "  openai/gpt-6-luna  " to "openai/gpt-6-luna",
             "  deepseek/deepseek-v4.1-flash  " to "deepseek/deepseek-v4.1-flash"
         ).forEach { (legacy, current) ->
@@ -204,7 +208,7 @@ class ApiKeyStoreTest {
         val store = ApiKeyStore(throwingPrefs, fallbackApiKey = "fallback-key")
 
         assertNull(store.loadOpenRouterKey())
-        assertEquals("openai/gpt-6-luna", store.loadModel())
+        assertEquals("z-ai/glm-5.3-flash", store.loadModel())
         assertEquals("openai/whisper-1", store.loadSttModel())
         assertEquals("hexgrad/kokoro-82m", store.loadTtsModel())
         assertEquals("af_alloy", store.loadTtsVoice())

@@ -18,9 +18,11 @@ import io.mockk.*
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -50,6 +52,53 @@ class OpenRouterChatEngineToolParsingTest {
         assertTrue((properties["session_id"] as JsonPrimitive).content.startsWith("alfred-"))
         assertTrue("local-conversation-id" !in (properties["session_id"] as JsonPrimitive).content)
         assertTrue(properties.containsKey("reasoning"))
+        assertEquals(
+            JsonArray(
+                listOf(
+                    JsonPrimitive("openai/gpt-6-luna"),
+                    JsonPrimitive("deepseek/deepseek-v4.1-flash")
+                )
+            ),
+            properties["models"]
+        )
+    }
+
+    @Test
+    fun `chat model fallback chains match supported OpenRouter routing rules`() {
+        val defaultEngine = OpenRouterChatEngine(apiKey = "test", webSearchClient = mockk())
+        assertEquals(
+            JsonArray(
+                listOf(
+                    JsonPrimitive("openai/gpt-6-luna"),
+                    JsonPrimitive("deepseek/deepseek-v4.1-flash")
+                )
+            ),
+            defaultEngine.requestAdditionalProperties(reasoningEnabled = false)["models"]
+        )
+
+        val gptEngine = OpenRouterChatEngine(
+            apiKey = "test",
+            model = "openai/gpt-6-luna",
+            webSearchClient = mockk()
+        )
+        assertEquals(
+            JsonArray(listOf(JsonPrimitive("deepseek/deepseek-v4.1-flash"))),
+            gptEngine.requestAdditionalProperties(reasoningEnabled = false)["models"]
+        )
+
+        val deepSeekEngine = OpenRouterChatEngine(
+            apiKey = "test",
+            model = "deepseek/deepseek-v4.1-flash",
+            webSearchClient = mockk()
+        )
+        assertFalse(deepSeekEngine.requestAdditionalProperties(reasoningEnabled = false).containsKey("models"))
+
+        val customEngine = OpenRouterChatEngine(
+            apiKey = "test",
+            model = "custom/test-model",
+            webSearchClient = mockk()
+        )
+        assertFalse(customEngine.requestAdditionalProperties(reasoningEnabled = false).containsKey("models"))
     }
 
     @Test
@@ -61,14 +110,22 @@ class OpenRouterChatEngineToolParsingTest {
     fun `koog model preserves selected OpenRouter model id`() {
         val method = OpenRouterChatEngine::class.java.declaredMethods.first { it.name.startsWith("buildKoogModel") }
         method.isAccessible = true
-        val model = method.invoke(buildEngine(), "google/gemini-3.5-flash")
-        val provider = model.javaClass.getMethod("getProvider").invoke(model)
-        val capabilities = model.javaClass.getMethod("getCapabilities").invoke(model) as List<*>
+        val supportedIds = listOf(
+            OpenRouterChatEngine.DEFAULT_MODEL,
+            OpenRouterChatEngine.GPT_FALLBACK_MODEL,
+            OpenRouterChatEngine.DEEPSEEK_FALLBACK_MODEL,
+            "google/gemini-3.5-flash"
+        )
+        supportedIds.forEach { modelId ->
+            val model = method.invoke(buildEngine(modelId), modelId)
+            val provider = model.javaClass.getMethod("getProvider").invoke(model)
+            val capabilities = model.javaClass.getMethod("getCapabilities").invoke(model) as List<*>
 
-        assertEquals("OpenRouter", provider.javaClass.getMethod("getDisplay").invoke(provider))
-        assertEquals("google/gemini-3.5-flash", model.javaClass.getMethod("getId").invoke(model))
-        assertTrue(capabilities.any { it.toString().contains("Tools") })
-        assertTrue(capabilities.any { it.toString().contains("Completion") })
+            assertEquals("OpenRouter", provider.javaClass.getMethod("getDisplay").invoke(provider))
+            assertEquals(modelId, model.javaClass.getMethod("getId").invoke(model))
+            assertTrue(capabilities.any { it.toString().contains("Tools") })
+            assertTrue(capabilities.any { it.toString().contains("Completion") })
+        }
     }
 
     @Test
@@ -303,9 +360,10 @@ class OpenRouterChatEngineToolParsingTest {
         assertEquals("Thinking... More thinking...", reasoningMessages.first().content)
     }
 
-    private fun buildEngine(): OpenRouterChatEngine {
+    private fun buildEngine(model: String = OpenRouterChatEngine.DEFAULT_MODEL): OpenRouterChatEngine {
         return OpenRouterChatEngine(
             apiKey = "test",
+            model = model,
             webSearchClient = object : WebSearchClient {
                 override suspend fun search(query: String): Result<String> = Result.success("")
             },

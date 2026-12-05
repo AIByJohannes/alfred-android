@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.aibyjohannes.alfred.core.audio.OpenRouterTtsClient
+import com.aibyjohannes.alfred.core.engine.OpenRouterChatEngine
 import com.aibyjohannes.alfred.core.notion.NotionCredentials
 import com.aibyjohannes.alfred.core.notion.NotionOAuthPending
 
@@ -382,11 +383,11 @@ class ApiKeyStore internal constructor(
         private const val KEY_TOOLS_ENABLED = "tools_enabled"
         private const val KEY_PREFER_LOCAL_VOICE = "prefer_local_voice"
         private const val KEY_LOCAL_VOICE_FALLBACK = "local_voice_fallback"
-        private const val DEFAULT_MODEL_VAL = "openai/gpt-6-luna"
+        private const val DEFAULT_MODEL_VAL = OpenRouterChatEngine.DEFAULT_MODEL
         private const val DEFAULT_SEARCH_TOOL_VAL = "perplexity"
         private val CHAT_MODEL_MIGRATIONS = mapOf(
-            "openai/gpt-5.6-luna" to DEFAULT_MODEL_VAL,
-            "deepseek/deepseek-v4-flash" to "deepseek/deepseek-v4.1-flash",
+            "openai/gpt-5.6-luna" to OpenRouterChatEngine.GPT_FALLBACK_MODEL,
+            "deepseek/deepseek-v4-flash" to OpenRouterChatEngine.DEEPSEEK_FALLBACK_MODEL,
             "google/gemma-4-31b-it" to DEFAULT_MODEL_VAL,
             "google/gemma-4-26b-a4b-it" to DEFAULT_MODEL_VAL,
             "qwen/qwen3-next-80b-a3b-instruct" to DEFAULT_MODEL_VAL,
@@ -417,6 +418,7 @@ class ApiKeyStore internal constructor(
 
         private fun normalizeChatModel(model: String): String {
             val trimmed = model.trim()
+            if (trimmed.isEmpty()) return DEFAULT_MODEL_VAL
             return CHAT_MODEL_MIGRATIONS[trimmed] ?: trimmed
         }
 

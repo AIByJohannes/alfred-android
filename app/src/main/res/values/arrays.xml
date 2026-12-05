@@ -1,18 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="model_labels">
-        <item>GPT-6 Luna (Default)</item>
+        <item>GLM 5.3 Flash (Default)</item>
+        <item>GPT-6 Luna</item>
         <item>DeepSeek V4.1 Flash</item>
     </string-array>
     <string-array name="model_short_labels">
+        <item>GLM 5.3 Flash</item>
         <item>GPT-6 Luna</item>
         <item>DeepSeek V4.1 Flash</item>
     </string-array>
     <string-array name="model_toolbar_labels">
+        <item>GLM 5.3 Flash</item>
         <item>GPT-6 Luna</item>
         <item>DS V4.1 Flash</item>
     </string-array>
     <string-array name="model_values">
+        <item>z-ai/glm-5.3-flash</item>
         <item>openai/gpt-6-luna</item>
         <item>deepseek/deepseek-v4.1-flash</item>
     </string-array>

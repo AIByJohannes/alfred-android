@@ -1429,8 +1429,9 @@ class OpenRouterChatEngine(
         if (reasoningEnabled) {
             put("reasoning", JsonObject(mapOf("effort" to JsonPrimitive("low"))))
         }
-        if (model == DEFAULT_MODEL) {
-            put("models", JsonArray(listOf(JsonPrimitive(FALLBACK_MODEL))))
+        val fallbackModels = fallbackModelsFor(model)
+        if (fallbackModels.isNotEmpty()) {
+            put("models", JsonArray(fallbackModels.map(::JsonPrimitive)))
         }
         if (privacyModeEnabled) {
             put("provider", JsonObject(mapOf("zdr" to JsonPrimitive(true))))
@@ -1659,8 +1660,17 @@ class OpenRouterChatEngine(
 
     companion object {
         const val ASK_USER_TOOL = "ask_user"
-        const val DEFAULT_MODEL = "openai/gpt-6-luna"
-        const val FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash"
+        const val DEFAULT_MODEL = "z-ai/glm-5.3-flash"
+        const val GPT_FALLBACK_MODEL = "openai/gpt-6-luna"
+        const val DEEPSEEK_FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash"
+        const val FALLBACK_MODEL = GPT_FALLBACK_MODEL
+        val DEFAULT_FALLBACK_MODELS = listOf(GPT_FALLBACK_MODEL, DEEPSEEK_FALLBACK_MODEL)
+
+        fun fallbackModelsFor(model: String): List<String> = when (model) {
+            DEFAULT_MODEL -> DEFAULT_FALLBACK_MODELS
+            GPT_FALLBACK_MODEL -> listOf(DEEPSEEK_FALLBACK_MODEL)
+            else -> emptyList()
+        }
         const val WEB_SEARCH_FUNCTION_NAME = "WebSearchTool"
         const val LOCAL_KNOWLEDGE_SEARCH_FUNCTION_NAME = "SearchLocalKnowledgeTool"
         const val TICKTICK_FUNCTION_NAME = "TickTickTool"
