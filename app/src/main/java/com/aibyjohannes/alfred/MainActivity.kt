@@ -307,8 +307,10 @@ class MainActivity : AppCompatActivity() {
     private fun setupDrawer() {
         workspaceAdapter = DrawerProjectsAdapter(
             onWorkspaceSelected = { workspace ->
-                Toast.makeText(this, getString(R.string.switching_workspace, workspace.name), Toast.LENGTH_SHORT).show()
-                homeViewModel.switchWorkspace(workspace.id)
+                if (homeViewModel.switchWorkspace(workspace.id)) {
+                    Toast.makeText(this, getString(R.string.switching_workspace, workspace.name), Toast.LENGTH_SHORT).show()
+                }
+                navigateToHome()
                 binding.drawerLayout.closeDrawer(GravityCompat.START)
             },
             onWorkspaceLongPressed = { workspace, view ->

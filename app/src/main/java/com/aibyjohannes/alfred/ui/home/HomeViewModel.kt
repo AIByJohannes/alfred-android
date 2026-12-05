@@ -948,11 +948,14 @@ class HomeViewModel internal constructor(
         }
     }
 
-    fun switchWorkspace(workspaceId: String) {
-        launchNavigation { store ->
+    fun switchWorkspace(workspaceId: String): Boolean {
+        if (workspaceId == _activeWorkspaceId.value && conversationReady && pendingConversationOperations == 0) {
+            return false
+        }
+        return launchNavigation { store ->
             val workspace = store.switchActiveWorkspace(workspaceId)
             stageActiveContext(store, workspace = workspace)
-        }
+        } != null
     }
 
     fun renameWorkspace(workspaceId: String, newName: String) {

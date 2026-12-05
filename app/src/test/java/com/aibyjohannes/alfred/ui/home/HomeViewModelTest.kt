@@ -3089,4 +3089,32 @@ class HomeViewModelTest {
         assertEquals("""{"q":"test"}""", traces.single { it.kind == UiTraceKind.TOOL_CALL }.content)
         assertEquals("tool-out", traces.single { it.kind == UiTraceKind.TOOL_RESULT }.content)
     }
+
+    @Test
+    fun `switchWorkspace ignores already active ready workspace but queues rapid round-trip`() = runTest {
+        val rootDir = java.nio.file.Files.createTempDirectory("alfred-workspace-switch-guard").toFile()
+        val store = FileConversationStore(FileChatHistoryStorage(rootDir), ObjectMapper(), MemoryConversationIndex(), testDispatcher)
+        val personal = store.getOrCreateActiveWorkspace()
+        val personalChat = store.getOrCreateActiveConversation()
+        store.appendMessage(personalChat.id, ChatMessage.ROLE_USER, "Personal note")
+        val work = store.createWorkspace("Work")
+        val workChat = store.createConversation()
+        store.appendMessage(workChat.id, ChatMessage.ROLE_USER, "Work note")
+        store.switchActiveWorkspace(personal.id)
+
+        viewModel.initialize(apiKeyStore, repository, store)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(personal.id, viewModel.activeWorkspaceId.value)
+        assertFalse(viewModel.switchWorkspace(personal.id))
+
+        assertTrue(viewModel.switchWorkspace(work.id))
+        // Rapidly switching back before the first switch finishes must still be queued.
+        assertTrue(viewModel.switchWorkspace(personal.id))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(personal.id, viewModel.activeWorkspaceId.value)
+        assertEquals(personalChat.id, viewModel.activeConversationId.value)
+        assertEquals(listOf("Personal note"), viewModel.messages.value.orEmpty().map { it.content })
+    }
 }
