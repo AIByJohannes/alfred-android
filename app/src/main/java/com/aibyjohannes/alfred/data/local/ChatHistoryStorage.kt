@@ -5,11 +5,14 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 interface ChatHistoryStorage {
     /** Stable identity of the resolved history root, not its user-facing parent folder. */
@@ -177,17 +180,41 @@ class FileChatHistoryStorage(
 
 class DocumentChatHistoryStorage private constructor(
     private val context: Context,
-    private val rootDirectory: DocumentFile
+    private val rootUri: Uri
 ) : ChatHistoryStorage {
+    private data class CachedDocument(
+        val uri: Uri,
+        val isDirectory: Boolean
+    )
+
+    private data class QueriedChild(
+        val entry: StorageEntry,
+        val document: CachedDocument
+    )
+
+    private val documentCache = ConcurrentHashMap<List<String>, CachedDocument>()
+
     override val identity: String by lazy {
         DocumentsContract.buildDocumentUri(
-            requireNotNull(rootDirectory.uri.authority),
-            DocumentsContract.getDocumentId(rootDirectory.uri)
+            requireNotNull(rootUri.authority),
+            DocumentsContract.getDocumentId(rootUri)
         ).toString()
     }
     override val supportsAtomicReplace: Boolean = false
     override fun ensureReady() {
-        require(rootDirectory.exists() && rootDirectory.isDirectory) {
+        val ready = runCatching {
+            context.contentResolver.query(
+                rootUri,
+                arrayOf(DocumentsContract.Document.COLUMN_MIME_TYPE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                cursor.moveToFirst() &&
+                    cursor.getString(0) == DocumentsContract.Document.MIME_TYPE_DIR
+            } == true
+        }.getOrDefault(false)
+        require(ready) {
             "Chat history folder is unavailable"
         }
     }
@@ -197,62 +224,105 @@ class DocumentChatHistoryStorage private constructor(
     }
 
     override fun readText(path: List<String>): StorageReadResult {
-        val file = findFile(path) ?: return StorageReadResult.Missing
-        val stream = context.contentResolver.openInputStream(file.uri)
-            ?: throw IllegalStateException("Could not open ${path.last()} for reading")
-        return StorageReadResult.Found(stream.bufferedReader().use { it.readText() })
+        require(path.isNotEmpty()) { "Path must not be empty" }
+        val key = pathKey(path)
+        val cached = documentCache[key]
+        if (cached != null) {
+            try {
+                return StorageReadResult.Found(readDocumentText(cached.uri, path.last()))
+            } catch (_: FileNotFoundException) {
+                invalidatePath(path)
+            }
+        }
+        val live = findDocument(path, useCache = false) ?: return StorageReadResult.Missing
+        return try {
+            StorageReadResult.Found(readDocumentText(live.uri, path.last()))
+        } catch (_: FileNotFoundException) {
+            invalidatePath(path)
+            StorageReadResult.Missing
+        }
     }
 
     override fun listChildren(path: List<String>): List<StorageEntry> {
-        val directory = if (path.isEmpty()) rootDirectory else findFile(path)
-            ?: return emptyList()
+        val directory = if (path.isEmpty()) {
+            CachedDocument(rootUri, isDirectory = true)
+        } else {
+            findDocument(path, useCache = true) ?: return emptyList()
+        }
         check(directory.isDirectory) { "Not a directory: ${path.joinToString("/")}" }
-        return queryChildren(context, directory)
+        val queried = try {
+            queryChildren(context, directory.uri)
+        } catch (_: FileNotFoundException) {
+            if (path.isEmpty()) return emptyList()
+            invalidatePath(path)
+            val refreshed = findDocument(path, useCache = false) ?: return emptyList()
+            check(refreshed.isDirectory) { "Not a directory: ${path.joinToString("/")}" }
+            queryChildren(context, refreshed.uri)
+        }
+        replaceDirectChildrenCache(path, queried)
+        return queried.map { it.entry }
     }
 
     override fun createFileExclusive(path: List<String>, mimeType: String) {
         require(path.isNotEmpty()) { "Path must not be empty" }
-        val current = getOrCreateDirectory(path.dropLast(1))
+        val parentPath = path.dropLast(1)
+        val current = getOrCreateDirectory(parentPath)
+        invalidatePath(path)
         check(findChild(context, current, path.last()) == null) {
             "File already exists: ${path.joinToString("/")}"
         }
-        current.createFile(mimeType, path.last())
-            ?: throw IllegalStateException("Could not create file ${path.last()}")
+        val createdUri = createDocument(current, mimeType, path.last())
+        documentCache[pathKey(path)] = CachedDocument(createdUri, isDirectory = false)
     }
 
     override fun renameDirectory(path: List<String>, newName: String) {
         require(path.isNotEmpty()) { "Path must not be empty" }
         requireValidNewName(newName)
-        val parent = if (path.size == 1) {
-            rootDirectory
+        val parentPath = path.dropLast(1)
+        val parent = if (parentPath.isEmpty()) {
+            rootUri
         } else {
-            findFile(path.dropLast(1))?.takeIf { it.isDirectory }
-                ?: throw IllegalStateException("Parent directory does not exist: ${path.dropLast(1).joinToString("/")}")
+            findDocument(parentPath, useCache = true)?.takeIf { it.isDirectory }?.uri
+                ?: throw IllegalStateException("Parent directory does not exist: ${parentPath.joinToString("/")}")
         }
-        val source = findChild(context, parent, path.last())?.takeIf { it.isDirectory }
+        val source = findChild(context, parent, path.last())?.takeIf { it.isDirectory }?.uri
             ?: throw IllegalStateException("Directory does not exist: ${path.joinToString("/")}")
         check(findChild(context, parent, newName) == null) {
-            "Directory already exists: ${path.dropLast(1).plus(newName).joinToString("/")}"
+            "Directory already exists: ${parentPath.plus(newName).joinToString("/")}"
         }
-        renameDocument(source, newName)
-        check(findChild(context, parent, newName)?.isDirectory == true) {
-            "Rename verification failed: ${path.joinToString("/")}"
-        }
+        invalidatePath(path)
+        invalidatePath(parentPath + newName)
+        renameDocument(source, path.last(), newName)
+        val renamed = findChild(context, parent, newName)?.takeIf { it.isDirectory }
+            ?: throw IllegalStateException("Rename verification failed: ${path.joinToString("/")}")
+        documentCache[pathKey(parentPath + newName)] = renamed
     }
 
     override fun writeText(path: List<String>, text: String, mimeType: String) {
-        val file = getOrCreateFile(path, mimeType)
-        writeAndSync(file, text, "wt")
+        val fileUri = getOrCreateFile(path, mimeType)
+        try {
+            writeAndSync(fileUri, path.last(), text, "wt")
+        } catch (_: FileNotFoundException) {
+            invalidatePath(path)
+            val refreshed = getOrCreateFile(path, mimeType)
+            writeAndSync(refreshed, path.last(), text, "wt")
+        }
         check((readText(path) as? StorageReadResult.Found)?.text == text) {
             "Write verification failed: ${path.joinToString("/")}"
         }
     }
 
     override fun appendLine(path: List<String>, line: String, mimeType: String) {
-        val file = getOrCreateFile(path, mimeType)
-        val existing = readDocumentText(file)
+        var fileUri = getOrCreateFile(path, mimeType)
+        val existing = try {
+            readDocumentText(fileUri, path.last())
+        } catch (_: FileNotFoundException) {
+            invalidatePath(path)
+            fileUri = getOrCreateFile(path, mimeType)
+            readDocumentText(fileUri, path.last())
+        }
         val payload = if (existing.isNotEmpty() && !existing.endsWith("\n")) "\n$line\n" else "$line\n"
-        writeAndSync(file, payload, "wa")
+        writeAndSync(fileUri, path.last(), payload, "wa")
         val written = (readText(path) as? StorageReadResult.Found)?.text
         check(endsWithCompleteLine(written, line)) {
             "Append verification failed: ${path.joinToString("/")}"
@@ -261,72 +331,166 @@ class DocumentChatHistoryStorage private constructor(
 
     override fun replaceTextVerified(path: List<String>, text: String, mimeType: String) {
         require(path.isNotEmpty()) { "Path must not be empty" }
-        val directory = getOrCreateDirectory(path.dropLast(1))
+        val parentPath = path.dropLast(1)
+        val directoryUri = getOrCreateDirectory(parentPath)
         val targetName = path.last()
-        val target = findChild(context, directory, targetName)
+        invalidatePath(path)
+        val target = findChild(context, directoryUri, targetName)?.uri
         val temporaryName = ".$targetName.${UUID.randomUUID()}.tmp"
-        val temporary = directory.createFile(mimeType, temporaryName)
-            ?: throw IllegalStateException("Could not create migration file $temporaryName")
-        writeAndSync(temporary, text, "wt")
-        check(readDocumentText(temporary) == text) { "Temporary write verification failed: $targetName" }
+        val temporary = createDocument(directoryUri, mimeType, temporaryName)
+        writeAndSync(temporary, temporaryName, text, "wt")
+        check(readDocumentText(temporary, temporaryName) == text) { "Temporary write verification failed: $targetName" }
 
         if (target == null) {
-            renameDocument(temporary, targetName)
-            val replaced = findChild(context, directory, targetName)
+            renameDocument(temporary, temporaryName, targetName)
+            val replaced = findChild(context, directoryUri, targetName)
                 ?: throw IllegalStateException("Replacement disappeared: $targetName")
-            check(readDocumentText(replaced) == text) { "Replacement verification failed: $targetName" }
+            check(readDocumentText(replaced.uri, targetName) == text) { "Replacement verification failed: $targetName" }
+            documentCache[pathKey(path)] = replaced
         } else {
             val backupName = ".$targetName.${UUID.randomUUID()}.legacy"
-            val backup = renameDocument(target, backupName)
+            val backup = renameDocument(target, targetName, backupName)
             try {
-                renameDocument(temporary, targetName)
-                val replaced = findChild(context, directory, targetName)
+                renameDocument(temporary, temporaryName, targetName)
+                val replaced = findChild(context, directoryUri, targetName)
                     ?: throw IllegalStateException("Replacement disappeared: $targetName")
-                check(readDocumentText(replaced) == text) { "Replacement verification failed: $targetName" }
-                check(backup.delete()) { "Could not remove migration backup $backupName" }
+                check(readDocumentText(replaced.uri, targetName) == text) { "Replacement verification failed: $targetName" }
+                check(deleteDocument(backup)) { "Could not remove migration backup $backupName" }
+                documentCache[pathKey(path)] = replaced
             } catch (error: Exception) {
-                runCatching { findChild(context, directory, targetName)?.delete() }
-                runCatching { renameDocument(backup, targetName) }
+                runCatching { findChild(context, directoryUri, targetName)?.uri?.let(::deleteDocument) }
+                runCatching { renameDocument(backup, backupName, targetName) }
+                invalidatePath(path)
                 throw error
             }
         }
     }
 
     override fun delete(path: List<String>) {
-        val file = findFile(path) ?: return
-        check(file.delete()) { "Could not delete ${path.joinToString("/")}" }
-    }
-
-    private fun findFile(path: List<String>): DocumentFile? {
         require(path.isNotEmpty()) { "Path must not be empty" }
-        var current = rootDirectory
-        for (segment in path.dropLast(1)) {
-            current = findChild(context, current, segment)?.takeIf { it.isDirectory } ?: return null
+        val uri = findDocument(path, useCache = true)?.uri ?: return
+        invalidatePath(path)
+        if (!runCatching { deleteDocument(uri) }.getOrDefault(false)) {
+            // Re-check live in case the cached document was already deleted externally.
+            val live = findDocument(path, useCache = false)?.uri ?: return
+            check(deleteDocument(live)) { "Could not delete ${path.joinToString("/")}" }
         }
-        return findChild(context, current, path.last())
     }
 
-    private fun getOrCreateFile(path: List<String>, mimeType: String): DocumentFile {
+    private fun findDocument(path: List<String>, useCache: Boolean): CachedDocument? {
         require(path.isNotEmpty()) { "Path must not be empty" }
-        val current = getOrCreateDirectory(path.dropLast(1))
-        return findChild(context, current, path.last())?.takeIf { it.isFile }
-            ?: current.createFile(mimeType, path.last())
-            ?: throw IllegalStateException("Could not create file ${path.last()}")
+        if (useCache) {
+            documentCache[pathKey(path)]?.let { return it }
+        }
+        var current = rootUri
+        val prefix = mutableListOf<String>()
+        for (segment in path.dropLast(1)) {
+            val next = resolveChild(prefix, current, segment, useCache = useCache)
+                ?.takeIf { it.isDirectory }
+                ?: return null
+            prefix.add(segment)
+            current = next.uri
+        }
+        return resolveChild(prefix, current, path.last(), useCache = useCache)
     }
 
-    private fun getOrCreateDirectory(path: List<String>): DocumentFile {
-        var current = rootDirectory
+    private fun resolveChild(
+        parentPath: List<String>,
+        parentUri: Uri,
+        displayName: String,
+        useCache: Boolean
+    ): CachedDocument? {
+        val childPath = parentPath + displayName
+        val key = pathKey(childPath)
+        if (useCache) {
+            documentCache[key]?.let { return it }
+        }
+        val queried = try {
+            queryChildren(context, parentUri)
+        } catch (_: FileNotFoundException) {
+            if (parentPath.isNotEmpty()) invalidatePath(parentPath)
+            return null
+        }
+        replaceDirectChildrenCache(parentPath, queried)
+        return documentCache[key]
+    }
+
+    private fun getOrCreateFile(path: List<String>, mimeType: String): Uri {
+        require(path.isNotEmpty()) { "Path must not be empty" }
+        val parentPath = path.dropLast(1)
+        val current = getOrCreateDirectory(parentPath)
+        val existing = resolveChild(parentPath, current, path.last(), useCache = true)
+            ?.takeIf { !it.isDirectory }
+        if (existing != null) return existing.uri
+        val created = createDocument(current, mimeType, path.last())
+        documentCache[pathKey(path)] = CachedDocument(created, isDirectory = false)
+        return created
+    }
+
+    private fun getOrCreateDirectory(path: List<String>): Uri {
+        var current = rootUri
+        val prefix = mutableListOf<String>()
         for (segment in path) {
-            current = findChild(context, current, segment)?.takeIf { it.isDirectory }
-                ?: current.createDirectory(segment)
-                ?: throw IllegalStateException("Could not create folder $segment")
+            val childPath = prefix + segment
+            val existing = resolveChild(prefix, current, segment, useCache = true)
+                ?.takeIf { it.isDirectory }
+            current = if (existing != null) {
+                existing.uri
+            } else {
+                val created = createDocument(current, DocumentsContract.Document.MIME_TYPE_DIR, segment)
+                documentCache[pathKey(childPath)] = CachedDocument(created, isDirectory = true)
+                created
+            }
+            prefix.add(segment)
         }
         return current
     }
 
-    private fun writeAndSync(file: DocumentFile, text: String, mode: String) {
-        val descriptor = context.contentResolver.openFileDescriptor(file.uri, mode)
-            ?: throw IllegalStateException("Could not open ${file.name} for writing")
+    private fun pathKey(path: List<String>): List<String> = path.map { it.lowercase(Locale.US) }
+
+    private fun invalidatePath(path: List<String>) {
+        val targetKey = pathKey(path)
+        val iterator = documentCache.keys.iterator()
+        while (iterator.hasNext()) {
+            val candidate = iterator.next()
+            if (candidate.size >= targetKey.size && candidate.subList(0, targetKey.size) == targetKey) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun replaceDirectChildrenCache(parentPath: List<String>, children: List<QueriedChild>) {
+        val parentKey = pathKey(parentPath)
+        val freshKeys = HashSet<List<String>>(children.size)
+        for (child in children) {
+            val childKey = parentKey + child.entry.name.lowercase(Locale.US)
+            freshKeys.add(childKey)
+            documentCache[childKey] = child.document
+        }
+        val iterator = documentCache.keys.iterator()
+        while (iterator.hasNext()) {
+            val candidate = iterator.next()
+            if (candidate.size > parentKey.size &&
+                candidate.subList(0, parentKey.size) == parentKey
+            ) {
+                val directChildKey = candidate.subList(0, parentKey.size + 1)
+                if (directChildKey !in freshKeys) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
+    private fun createDocument(parentUri: Uri, mimeType: String, displayName: String): Uri =
+        DocumentsContract.createDocument(context.contentResolver, parentUri, mimeType, displayName)
+            ?: throw IllegalStateException("Could not create ${if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) "folder" else "file"} $displayName")
+
+    private fun deleteDocument(uri: Uri): Boolean =
+        DocumentsContract.deleteDocument(context.contentResolver, uri)
+
+    private fun writeAndSync(uri: Uri, displayName: String, text: String, mode: String) {
+        val descriptor = context.contentResolver.openFileDescriptor(uri, mode)
+            ?: throw IllegalStateException("Could not open $displayName for writing")
         descriptor.use { parcel ->
             FileOutputStream(parcel.fileDescriptor).use { stream ->
                 stream.write(text.toByteArray(Charsets.UTF_8))
@@ -336,18 +500,15 @@ class DocumentChatHistoryStorage private constructor(
         }
     }
 
-    private fun readDocumentText(file: DocumentFile): String {
-        val stream = context.contentResolver.openInputStream(file.uri)
-            ?: throw IllegalStateException("Could not open ${file.name} for reading")
+    private fun readDocumentText(uri: Uri, displayName: String): String {
+        val stream = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Could not open $displayName for reading")
         return stream.bufferedReader().use { it.readText() }
     }
 
-    private fun renameDocument(file: DocumentFile, newName: String): DocumentFile {
-        val renamedUri = DocumentsContract.renameDocument(context.contentResolver, file.uri, newName)
-            ?: throw IllegalStateException("Could not rename ${file.name} to $newName")
-        return DocumentFile.fromSingleUri(context, renamedUri)
-            ?: throw IllegalStateException("Could not resolve renamed document $newName")
-    }
+    private fun renameDocument(uri: Uri, currentName: String, newName: String): Uri =
+        DocumentsContract.renameDocument(context.contentResolver, uri, newName)
+            ?: throw IllegalStateException("Could not rename $currentName to $newName")
 
     companion object {
         const val APP_FOLDER_NAME = "Alfred"
@@ -355,41 +516,36 @@ class DocumentChatHistoryStorage private constructor(
         fun fromParentUri(context: Context, parentUri: Uri): DocumentChatHistoryStorage {
             val parent = DocumentFile.fromTreeUri(context, parentUri)
                 ?: throw IllegalArgumentException("Invalid chat history folder")
-            
-            val isAlreadyRoot = parent.name?.equals(APP_FOLDER_NAME, ignoreCase = true) == true ||
-                    hasMetadataFile(context, parent) || hasEventStorage(context, parent)
 
-            val root = if (isAlreadyRoot) {
-                parent
+            val isAlreadyRoot = parent.name?.equals(APP_FOLDER_NAME, ignoreCase = true) == true ||
+                hasExistingAppLayout(context, parent.uri)
+
+            val rootUri = if (isAlreadyRoot) {
+                parent.uri
             } else {
-                val existing = findChild(context, parent, APP_FOLDER_NAME)
-                existing?.takeIf { it.isDirectory }
-                    ?: parent.createDirectory(APP_FOLDER_NAME)
+                val existing = findChild(context, parent.uri, APP_FOLDER_NAME)?.takeIf { it.isDirectory }?.uri
+                existing
+                    ?: DocumentsContract.createDocument(
+                        context.contentResolver,
+                        parent.uri,
+                        DocumentsContract.Document.MIME_TYPE_DIR,
+                        APP_FOLDER_NAME
+                    )
                     ?: throw IllegalStateException("Could not create $APP_FOLDER_NAME folder")
             }
-            return DocumentChatHistoryStorage(context.applicationContext, root)
+            return DocumentChatHistoryStorage(context.applicationContext, rootUri)
         }
 
-        private fun hasMetadataFile(context: Context, parent: DocumentFile): Boolean {
-            return findChild(context, parent, "metadata.json") != null
-        }
-
-        private fun hasEventStorage(context: Context, parent: DocumentFile): Boolean = runCatching {
-            queryChildren(context, parent).any { 
-                (it.isDirectory && it.name == "workspaces") || (it.isDirectory && it.name.startsWith("workspace-"))
+        private fun hasExistingAppLayout(context: Context, parentUri: Uri): Boolean = runCatching {
+            queryChildren(context, parentUri).any { (entry, _) ->
+                entry.name.equals("metadata.json", ignoreCase = true) ||
+                    (entry.isDirectory && (entry.name == "workspaces" || entry.name.startsWith("workspace-")))
             }
         }.getOrDefault(false)
 
-        private fun findChild(context: Context, parent: DocumentFile, displayName: String): DocumentFile? {
-            try {
-                val file = parent.findFile(displayName)
-                if (file != null) return file
-            } catch (_: Exception) {
-                // Fall back to a direct provider query, which either succeeds or throws.
-            }
-
-            val parentDocId = DocumentsContract.getDocumentId(parent.uri)
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parent.uri, parentDocId)
+        private fun findChild(context: Context, parentUri: Uri, displayName: String): CachedDocument? {
+            val parentDocId = DocumentsContract.getDocumentId(parentUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parentUri, parentDocId)
             val cursor = context.contentResolver.query(
                 childrenUri,
                 arrayOf(
@@ -398,7 +554,7 @@ class DocumentChatHistoryStorage private constructor(
                     DocumentsContract.Document.COLUMN_MIME_TYPE
                 ),
                 null, null, null
-            ) ?: throw IllegalStateException("Could not query children of ${parent.name}")
+            ) ?: throw IllegalStateException("Could not query children of $parentDocId")
             cursor.use {
                 val idIndex = it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val nameIndex = it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
@@ -407,43 +563,46 @@ class DocumentChatHistoryStorage private constructor(
                     val name = it.getString(nameIndex)
                     if (displayName.equals(name, ignoreCase = true)) {
                         val docId = it.getString(idIndex)
-                        val mimeType = it.getString(mimeIndex)
-                        val isDir = DocumentsContract.Document.MIME_TYPE_DIR == mimeType
-                        val fileUri = DocumentsContract.buildDocumentUriUsingTree(parent.uri, docId)
-                        return if (isDir) {
-                            DocumentFile.fromTreeUri(context, fileUri)
-                        } else {
-                            DocumentFile.fromSingleUri(context, fileUri)
-                        }
+                        val isDir = DocumentsContract.Document.MIME_TYPE_DIR == it.getString(mimeIndex)
+                        return CachedDocument(
+                            uri = DocumentsContract.buildDocumentUriUsingTree(parentUri, docId),
+                            isDirectory = isDir
+                        )
                     }
                 }
             }
             return null
         }
 
-        private fun queryChildren(context: Context, parent: DocumentFile): List<StorageEntry> {
-            val parentDocId = DocumentsContract.getDocumentId(parent.uri)
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parent.uri, parentDocId)
+        private fun queryChildren(context: Context, parentUri: Uri): List<QueriedChild> {
+            val parentDocId = DocumentsContract.getDocumentId(parentUri)
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parentUri, parentDocId)
             val cursor = context.contentResolver.query(
                 childrenUri,
                 arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                     DocumentsContract.Document.COLUMN_MIME_TYPE,
                     DocumentsContract.Document.COLUMN_SIZE
                 ),
                 null, null, null
-            ) ?: throw IllegalStateException("Could not query children of ${parent.name}")
+            ) ?: throw IllegalStateException("Could not query children of $parentDocId")
             return cursor.use {
+                val idIndex = it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                 val nameIndex = it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                 val mimeIndex = it.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
                 val sizeIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
                 buildList {
                     while (it.moveToNext()) {
+                        val docId = it.getString(idIndex)
+                        val name = it.getString(nameIndex)
+                        val isDir = it.getString(mimeIndex) == DocumentsContract.Document.MIME_TYPE_DIR
+                        val size = if (sizeIndex >= 0 && !it.isNull(sizeIndex)) it.getLong(sizeIndex) else 0L
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(parentUri, docId)
                         add(
-                            StorageEntry(
-                                name = it.getString(nameIndex),
-                                isDirectory = it.getString(mimeIndex) == DocumentsContract.Document.MIME_TYPE_DIR,
-                                size = if (sizeIndex >= 0 && !it.isNull(sizeIndex)) it.getLong(sizeIndex) else 0L
+                            QueriedChild(
+                                entry = StorageEntry(name = name, isDirectory = isDir, size = size),
+                                document = CachedDocument(uri = uri, isDirectory = isDir)
                             )
                         )
                     }

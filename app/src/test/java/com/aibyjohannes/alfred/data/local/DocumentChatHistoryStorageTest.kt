@@ -110,6 +110,48 @@ class DocumentChatHistoryStorageTest {
         )
     }
 
+    @Test
+    fun `cold scan across many document provider conversations avoids per-file directory queries`() = runTest {
+        val treeUri = DocumentsContract.buildTreeDocumentUri(authority, ROOT_DOC_ID)
+        val writerStore = FileConversationStore(DocumentChatHistoryStorage.fromParentUri(context, treeUri))
+        repeat(40) { index ->
+            val chat = writerStore.createConversation()
+            writerStore.appendMessage(chat.id, "user", "Conversation #$index")
+        }
+
+        // Fresh storage + fresh in-memory index simulates a cold install rebuild.
+        TestLocalDocumentsProvider.queryCountsByAuthority[authority] = 0
+        val coldStorage = DocumentChatHistoryStorage.fromParentUri(context, treeUri)
+        val coldStore = FileConversationStore(coldStorage)
+
+        val conversations = coldStore.listConversations()
+        val queryCount = TestLocalDocumentsProvider.queryCountsByAuthority[authority] ?: 0
+
+        assertEquals(40, conversations.size)
+        org.junit.Assert.assertTrue(
+            "Expected O(directories) SAF queries during 40-chat cold scan, but saw $queryCount",
+            queryCount <= 15
+        )
+    }
+
+    @Test
+    fun `external file deletion invalidates cached document URI and returns Missing`() {
+        val treeUri = DocumentsContract.buildTreeDocumentUri(authority, ROOT_DOC_ID)
+        val storage = DocumentChatHistoryStorage.fromParentUri(context, treeUri)
+        val path = listOf("workspaces", "test-ws", "chat.jsonl")
+        storage.writeText(path, "hello\n", "application/x-ndjson")
+
+        // Populate directory child cache.
+        val entries = storage.listChildren(listOf("workspaces", "test-ws"))
+        assertEquals(listOf("chat.jsonl"), entries.map { it.name })
+
+        // Delete the backing file externally (simulating Syncthing / file manager removal).
+        val backingFile = rootDir.walkTopDown().first { it.isFile && it.name == "chat.jsonl" }
+        org.junit.Assert.assertTrue(backingFile.delete())
+
+        assertEquals(StorageReadResult.Missing, storage.readText(path))
+    }
+
     companion object {
         private const val ROOT_DOC_ID = "root"
     }
@@ -117,6 +159,7 @@ class DocumentChatHistoryStorageTest {
     class TestLocalDocumentsProvider : ContentProvider() {
         companion object {
             val rootsByAuthority = mutableMapOf<String, File>()
+            val queryCountsByAuthority = mutableMapOf<String, Int>()
             private val DEFAULT_DOCUMENT_PROJECTION = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
@@ -163,6 +206,7 @@ class DocumentChatHistoryStorageTest {
             selectionArgs: Array<out String>?,
             sortOrder: String?
         ): Cursor {
+            queryCountsByAuthority[authorityName] = (queryCountsByAuthority[authorityName] ?: 0) + 1
             val cols = projection ?: DEFAULT_DOCUMENT_PROJECTION
             val segments = uri.pathSegments
             val isChildren = segments.lastOrNull() == "children"
