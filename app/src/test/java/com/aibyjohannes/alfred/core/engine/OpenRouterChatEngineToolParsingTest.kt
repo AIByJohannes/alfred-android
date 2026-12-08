@@ -13,6 +13,7 @@ import com.aibyjohannes.alfred.core.search.LocalKnowledgeSearchResult
 import com.aibyjohannes.alfred.core.search.LocalKnowledgeSource
 import com.aibyjohannes.alfred.core.search.WebSearchClient
 import com.aibyjohannes.alfred.core.skills.SkillClient
+import com.aibyjohannes.alfred.core.skills.SkillSpecOptions
 import com.aibyjohannes.alfred.core.skills.SkillSummary
 import io.mockk.*
 import kotlinx.coroutines.flow.flowOf
@@ -616,7 +617,7 @@ class OpenRouterChatEngineToolParsingTest {
     }
 
     @Test
-    fun `skill tools register management always and read tools only when valid skills are available`() {
+    fun `skill tools register management always and enum-constrained read tools only when valid skills are available`() {
         val skillClient = mockk<SkillClient>()
         val engine = OpenRouterChatEngine(
             apiKey = "test",
@@ -628,24 +629,40 @@ class OpenRouterChatEngineToolParsingTest {
         }
         method.isAccessible = true
 
-        val withoutSkills = method.invoke(engine, emptyList<Any>(), false) as List<*>
-        val withSkills = method.invoke(engine, emptyList<Any>(), true) as List<*>
+        val discovered = listOf(
+            SkillSummary("meeting-prep", "meeting-prep", "Prepare for meetings"),
+            SkillSummary("repo-audit", "repo-audit", "Audit repository")
+        )
+        val withoutSkills = method.invoke(engine, emptyList<Any>(), emptyList<SkillSummary>()) as List<*>
+        val withSkills = method.invoke(engine, emptyList<Any>(), discovered) as List<*>
         val namesWithout = withoutSkills.map { it?.javaClass?.getMethod("getName")?.invoke(it) }
         val namesWith = withSkills.map { it?.javaClass?.getMethod("getName")?.invoke(it) }
 
         assertTrue(OpenRouterChatEngine.READ_SKILL_TOOL !in namesWithout)
         assertTrue(OpenRouterChatEngine.CREATE_SKILL_TOOL in namesWithout)
+        assertTrue(OpenRouterChatEngine.UPDATE_SKILL_TOOL in namesWithout)
         assertTrue(OpenRouterChatEngine.RENAME_SKILL_TOOL in namesWithout)
         assertTrue(OpenRouterChatEngine.WRITE_SKILL_REFERENCE_TOOL in namesWithout)
         assertTrue(OpenRouterChatEngine.READ_SKILL_TOOL in namesWith)
         assertTrue(OpenRouterChatEngine.READ_SKILL_REFERENCE_TOOL in namesWith)
         assertTrue(OpenRouterChatEngine.CREATE_SKILL_TOOL in namesWith)
+        assertTrue(OpenRouterChatEngine.UPDATE_SKILL_TOOL in namesWith)
         assertTrue(OpenRouterChatEngine.RENAME_SKILL_TOOL in namesWith)
         assertTrue(OpenRouterChatEngine.WRITE_SKILL_REFERENCE_TOOL in namesWith)
+
+        val readSkillDescriptor = withSkills.single {
+            it?.javaClass?.getMethod("getName")?.invoke(it) == OpenRouterChatEngine.READ_SKILL_TOOL
+        } as ai.koog.agents.core.tools.ToolDescriptor
+        val skillParamType = readSkillDescriptor.requiredParameters.single().type
+        assertTrue(skillParamType is ai.koog.agents.core.tools.ToolParameterType.Enum)
+        assertEquals(
+            listOf("meeting-prep", "repo-audit"),
+            (skillParamType as ai.koog.agents.core.tools.ToolParameterType.Enum).entries.toList()
+        )
     }
 
     @Test
-    fun `skill catalog instructs model to load matching skills on demand`() {
+    fun `skill catalog emits XML available_skills and instructs model to load matching skills on demand`() {
         val method = OpenRouterChatEngine::class.java.declaredMethods.first {
             it.name.startsWith("formatSkillsCatalog")
         }
@@ -653,13 +670,17 @@ class OpenRouterChatEngineToolParsingTest {
 
         val catalog = method.invoke(
             buildEngine(),
-            listOf(SkillSummary("meeting-prep", "meeting-prep", "Prepare for meetings"))
+            listOf(SkillSummary("meeting-prep", "meeting-prep", "Prepare for meetings & <reviews>"))
         ) as String
 
-        assertTrue(catalog.contains("meeting-prep: Prepare for meetings"))
+        assertTrue(catalog.contains("<available_skills>"))
+        assertTrue(catalog.contains("<name>meeting-prep</name>"))
+        assertTrue(catalog.contains("<description>Prepare for meetings &amp; &lt;reviews&gt;</description>"))
+        assertTrue(catalog.contains("</available_skills>"))
         assertTrue(catalog.contains(OpenRouterChatEngine.READ_SKILL_TOOL))
         assertTrue(catalog.contains(OpenRouterChatEngine.READ_SKILL_REFERENCE_TOOL))
         assertTrue(catalog.contains(OpenRouterChatEngine.CREATE_SKILL_TOOL))
+        assertTrue(catalog.contains(OpenRouterChatEngine.UPDATE_SKILL_TOOL))
         assertTrue(catalog.contains(OpenRouterChatEngine.RENAME_SKILL_TOOL))
         assertTrue(catalog.contains(OpenRouterChatEngine.WRITE_SKILL_REFERENCE_TOOL))
     }
@@ -688,8 +709,62 @@ class OpenRouterChatEngineToolParsingTest {
         assertTrue(engine.sendMessage("prepare me", emptyList()).isSuccess)
 
         val messageText = promptSlot.captured.messages.joinToString("\n")
-        assertTrue(messageText.contains("meeting-prep: Prepare for meetings"))
+        assertTrue(messageText.contains("<available_skills>"))
+        assertTrue(messageText.contains("<name>meeting-prep</name>"))
+        assertTrue(messageText.contains("<description>Prepare for meetings</description>"))
         coVerify(exactly = 1) { skillClient.listSkills() }
+    }
+
+    @Test
+    fun `stream refreshes skill catalog mid-turn after skill creation and marks lifecycle failures as errors`() = runTest {
+        val skillClient = mockk<SkillClient>()
+        coEvery { skillClient.listSkills() } returnsMany listOf(
+            Result.success(emptyList()),
+            Result.success(listOf(SkillSummary("meeting-prep", "meeting-prep", "Prepare for meetings")))
+        )
+        coEvery {
+            skillClient.createSkill("meeting-prep", "Prepare for meetings", "# Meeting Prep", SkillSpecOptions())
+        } returns Result.success("Created skill: meeting-prep")
+        coEvery {
+            skillClient.updateSkill("missing", "Desc", "Body", SkillSpecOptions())
+        } returns Result.failure(IllegalArgumentException("Skill is missing"))
+        val client = mockk<OpenRouterLLMClient>(relaxed = true)
+        val prompts = mutableListOf<Prompt>()
+        coEvery { client.executeStreaming(capture(prompts), any(), any()) } returnsMany listOf(
+            flowOf(
+                StreamFrame.ToolCallComplete(
+                    id = "call-1",
+                    name = OpenRouterChatEngine.CREATE_SKILL_TOOL,
+                    content = """{"skill_id":"meeting-prep","description":"Prepare for meetings","instructions":"# Meeting Prep"}""",
+                    index = 0
+                ),
+                StreamFrame.ToolCallComplete(
+                    id = "call-2",
+                    name = OpenRouterChatEngine.UPDATE_SKILL_TOOL,
+                    content = """{"skill_id":"missing","description":"Desc","instructions":"Body"}""",
+                    index = 1
+                )
+            ),
+            flowOf(StreamFrame.TextDelta(text = "Done"))
+        )
+        val engine = spyk(
+            OpenRouterChatEngine(
+                apiKey = "test",
+                webSearchClient = mockk(),
+                skillClient = skillClient
+            )
+        ) {
+            every { createOpenRouterClient() } returns client
+        }
+
+        val events = engine.streamMessage("create a skill", emptyList()).toList()
+        val toolResults = events.filterIsInstance<ChatStreamEvent.ToolResultAvailable>()
+
+        assertFalse(toolResults.single { it.toolCallId == "call-1" }.isError)
+        assertTrue(toolResults.single { it.toolCallId == "call-2" }.isError)
+        assertEquals(2, prompts.size)
+        assertFalse(prompts[0].messages.joinToString("\n").contains("<available_skills>"))
+        assertTrue(prompts[1].messages.joinToString("\n").contains("<name>meeting-prep</name>"))
     }
 
     @Test
@@ -710,6 +785,11 @@ class OpenRouterChatEngineToolParsingTest {
             OpenRouterChatEngine.READ_SKILL_TOOL,
             """{"skill_id":"meeting-prep"}"""
         )
+        val skillByNameAlias = executeToolCall(
+            engine,
+            OpenRouterChatEngine.READ_SKILL_TOOL,
+            """{"name":"meeting-prep"}"""
+        )
         val reference = executeToolCall(
             engine,
             OpenRouterChatEngine.READ_SKILL_REFERENCE_TOOL,
@@ -717,15 +797,25 @@ class OpenRouterChatEngineToolParsingTest {
         )
 
         assertEquals("skill body", skill)
+        assertEquals("skill body", skillByNameAlias)
         assertEquals("reference body", reference)
     }
 
     @Test
-    fun `executeToolCall dispatches skill lifecycle operations`() = runTest {
+    fun `executeToolCall dispatches skill lifecycle operations including optional spec fields and updates`() = runTest {
         val skillClient = mockk<SkillClient>()
+        val expectedOptions = SkillSpecOptions(
+            license = "Apache-2.0",
+            compatibility = "Offline",
+            metadata = mapOf("author" to "johannes", "version" to "1.0"),
+            allowedTools = "Read"
+        )
         coEvery {
-            skillClient.createSkill("meeting-prep", "Prepare for meetings", "# Meeting Prep")
+            skillClient.createSkill("meeting-prep", "Prepare for meetings", "# Meeting Prep", expectedOptions)
         } returns Result.success("created")
+        coEvery {
+            skillClient.updateSkill("meeting-prep", "Updated description", "# Updated", SkillSpecOptions(license = "MIT"))
+        } returns Result.success("updated")
         coEvery {
             skillClient.renameSkill("meeting-prep", "meeting-planning")
         } returns Result.success("renamed")
@@ -741,7 +831,12 @@ class OpenRouterChatEngineToolParsingTest {
         val create = executeToolCall(
             engine,
             OpenRouterChatEngine.CREATE_SKILL_TOOL,
-            """{"skill_id":"meeting-prep","description":"Prepare for meetings","instructions":"# Meeting Prep"}"""
+            """{"skill_id":"meeting-prep","description":"Prepare for meetings","instructions":"# Meeting Prep","license":"Apache-2.0","compatibility":"Offline","metadata":{"author":"johannes","version":"1.0"},"allowed_tools":"Read"}"""
+        )
+        val update = executeToolCall(
+            engine,
+            OpenRouterChatEngine.UPDATE_SKILL_TOOL,
+            """{"skill_id":"meeting-prep","description":"Updated description","instructions":"# Updated","license":"MIT"}"""
         )
         val rename = executeToolCall(
             engine,
@@ -755,6 +850,7 @@ class OpenRouterChatEngineToolParsingTest {
         )
 
         assertEquals("created", create)
+        assertEquals("updated", update)
         assertEquals("renamed", rename)
         assertEquals("wrote", writeReference)
     }
@@ -775,6 +871,9 @@ class OpenRouterChatEngineToolParsingTest {
         )
         assertTrue(
             executeToolCall(engine, OpenRouterChatEngine.CREATE_SKILL_TOOL, "{}").startsWith("Skill create failed")
+        )
+        assertTrue(
+            executeToolCall(engine, OpenRouterChatEngine.UPDATE_SKILL_TOOL, "{}").startsWith("Skill update failed")
         )
         assertTrue(
             executeToolCall(engine, OpenRouterChatEngine.RENAME_SKILL_TOOL, "{}").startsWith("Skill rename failed")

@@ -32,7 +32,9 @@ import com.aibyjohannes.alfred.core.search.LocalKnowledgeSource
 import com.aibyjohannes.alfred.core.search.ObsidianClient
 import com.aibyjohannes.alfred.core.search.ObsidianCliEmulator
 import com.aibyjohannes.alfred.core.search.WebSearchClient
+import com.aibyjohannes.alfred.core.skills.AgentSkillSpec
 import com.aibyjohannes.alfred.core.skills.SkillClient
+import com.aibyjohannes.alfred.core.skills.SkillSpecOptions
 import com.aibyjohannes.alfred.core.skills.SkillSummary
 import com.aibyjohannes.alfred.core.ticktick.TickTickClient
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -132,8 +134,8 @@ class OpenRouterChatEngine(
                         (notionMcpClient?.getMcpTools() ?: emptyList()) +
                         (githubMcpClient?.getMcpTools() ?: emptyList())
                 } else emptyList()
-                val skills = if (toolsEnabled) skillClient?.listSkills()?.getOrDefault(emptyList()).orEmpty() else emptyList()
-                val tools = if (toolsEnabled) buildAlfredToolDescriptors(mcpTools, skills.isNotEmpty()) else emptyList()
+                var skills = if (toolsEnabled) skillClient?.listSkills()?.getOrDefault(emptyList()).orEmpty() else emptyList()
+                var tools = if (toolsEnabled) buildAlfredToolDescriptors(mcpTools, skills) else emptyList()
                 val traces = mutableListOf<ToolCallTrace>()
                 val turnId = System.currentTimeMillis().toString()
                 val promptMessages = conversationHistory
@@ -255,9 +257,19 @@ class OpenRouterChatEngine(
                             result.startsWith("Obsidian list folder failed", ignoreCase = true) ||
                             result.startsWith("Obsidian integration is not configured", ignoreCase = true) ||
                             result.startsWith("Skill read failed", ignoreCase = true) ||
-                            result.startsWith("Skill reference read failed", ignoreCase = true)
+                            result.startsWith("Skill reference read failed", ignoreCase = true) ||
+                            result.startsWith("Skill create failed", ignoreCase = true) ||
+                            result.startsWith("Skill update failed", ignoreCase = true) ||
+                            result.startsWith("Skill rename failed", ignoreCase = true) ||
+                            result.startsWith("Skill reference write failed", ignoreCase = true) ||
+                            result.startsWith("Skill reference delete failed", ignoreCase = true) ||
+                            result.startsWith("Skill reference move failed", ignoreCase = true)
                         if (toolCall.name == GENERATE_IMAGE_TOOL && !isError) {
                             generatedImageWidgets += result
+                        }
+                        if (!isError && toolCall.name in SKILL_MUTATING_TOOLS && toolsEnabled) {
+                            skills = skillClient?.listSkills()?.getOrDefault(emptyList()).orEmpty()
+                            tools = buildAlfredToolDescriptors(mcpTools, skills)
                         }
                         traces.add(
                             ToolCallTrace(
@@ -365,11 +377,11 @@ class OpenRouterChatEngine(
 
     internal fun buildAlfredToolDescriptors(
         mcpTools: List<ToolDescriptor> = emptyList()
-    ): List<ToolDescriptor> = buildAlfredToolDescriptors(mcpTools, skillsAvailable = false)
+    ): List<ToolDescriptor> = buildAlfredToolDescriptors(mcpTools, skills = emptyList())
 
     internal fun buildAlfredToolDescriptors(
         mcpTools: List<ToolDescriptor>,
-        skillsAvailable: Boolean = false
+        skills: List<SkillSummary>
     ): List<ToolDescriptor> {
         val alfredTools = mutableListOf(
             ToolDescriptor(
@@ -640,19 +652,41 @@ class OpenRouterChatEngine(
         }
 
         if (skillClient != null) {
+            val optionalSkillFrontmatterParameters = listOf(
+                ToolParameterDescriptor(
+                    name = "license",
+                    description = "Optional license name or bundled license filename (e.g. Apache-2.0)",
+                    type = ToolParameterType.String
+                ),
+                ToolParameterDescriptor(
+                    name = "compatibility",
+                    description = "Optional environment requirements (1-500 chars); omit unless truly required",
+                    type = ToolParameterType.String
+                ),
+                ToolParameterDescriptor(
+                    name = "metadata",
+                    description = "Optional JSON object mapping string keys to string values (e.g. {\"author\":\"example\",\"version\":\"1.0\"})",
+                    type = ToolParameterType.String
+                ),
+                ToolParameterDescriptor(
+                    name = "allowed_tools",
+                    description = "Optional space-delimited string of pre-approved tools (experimental)",
+                    type = ToolParameterType.String
+                )
+            )
             alfredTools.add(
                 ToolDescriptor(
                     name = CREATE_SKILL_TOOL,
-                    description = "Create a new Agent Skill under Alfred storage with a generated SKILL.md. Fails if the skill already exists.",
+                    description = "Create a new Agent Skill under Alfred storage with a spec-compliant SKILL.md. Fails if the skill already exists.",
                     requiredParameters = listOf(
                         ToolParameterDescriptor(
                             name = "skill_id",
-                            description = "Lowercase hyphenated skill id, matching the new skill folder name",
+                            description = "Lowercase hyphenated skill name (1-64 chars), matching the new skill folder name",
                             type = ToolParameterType.String
                         ),
                         ToolParameterDescriptor(
                             name = "description",
-                            description = "Skill description explaining what the skill does and when to use it",
+                            description = "Skill description (1-1024 chars) explaining what the skill does and when to use it",
                             type = ToolParameterType.String
                         ),
                         ToolParameterDescriptor(
@@ -660,7 +694,32 @@ class OpenRouterChatEngine(
                             description = "Markdown instructions for the SKILL.md body",
                             type = ToolParameterType.String
                         )
-                    )
+                    ),
+                    optionalParameters = optionalSkillFrontmatterParameters
+                )
+            )
+            alfredTools.add(
+                ToolDescriptor(
+                    name = UPDATE_SKILL_TOOL,
+                    description = "Update an existing Agent Skill's SKILL.md frontmatter and Markdown instructions while preserving bundled files.",
+                    requiredParameters = listOf(
+                        ToolParameterDescriptor(
+                            name = "skill_id",
+                            description = "Existing skill name to update",
+                            type = ToolParameterType.String
+                        ),
+                        ToolParameterDescriptor(
+                            name = "description",
+                            description = "Updated skill description (1-1024 chars) explaining what the skill does and when to use it",
+                            type = ToolParameterType.String
+                        ),
+                        ToolParameterDescriptor(
+                            name = "instructions",
+                            description = "Updated Markdown instructions for the SKILL.md body",
+                            type = ToolParameterType.String
+                        )
+                    ),
+                    optionalParameters = optionalSkillFrontmatterParameters
                 )
             )
             alfredTools.add(
@@ -670,12 +729,12 @@ class OpenRouterChatEngine(
                     requiredParameters = listOf(
                         ToolParameterDescriptor(
                             name = "from_skill_id",
-                            description = "Current skill id",
+                            description = "Current skill name",
                             type = ToolParameterType.String
                         ),
                         ToolParameterDescriptor(
                             name = "to_skill_id",
-                            description = "New lowercase hyphenated skill id",
+                            description = "New lowercase hyphenated skill name (1-64 chars)",
                             type = ToolParameterType.String
                         )
                     )
@@ -684,21 +743,21 @@ class OpenRouterChatEngine(
             alfredTools.add(
                 ToolDescriptor(
                     name = WRITE_SKILL_REFERENCE_TOOL,
-                    description = "Create or update a Markdown or text reference file inside an existing skill directory.",
+                    description = "Create or update a bundled text file (e.g. under references/, assets/, or scripts/) inside an existing skill directory.",
                     requiredParameters = listOf(
                         ToolParameterDescriptor(
                             name = "skill_id",
-                            description = "The skill id from the available skills catalog",
+                            description = "The skill name from <available_skills>",
                             type = ToolParameterType.String
                         ),
                         ToolParameterDescriptor(
                             name = "path",
-                            description = "Forward-slash relative .md or .txt path inside the skill directory",
+                            description = "Forward-slash relative path inside the skill directory (place scripts under scripts/)",
                             type = ToolParameterType.String
                         ),
                         ToolParameterDescriptor(
                             name = "content",
-                            description = "Reference file content",
+                            description = "UTF-8 text file content",
                             type = ToolParameterType.String
                         )
                     )
@@ -707,36 +766,38 @@ class OpenRouterChatEngine(
             alfredTools.add(
                 ToolDescriptor(
                     name = DELETE_SKILL_REFERENCE_TOOL,
-                    description = "Delete an existing Markdown or text reference file after the user explicitly asks for deletion.",
+                    description = "Delete an existing bundled resource file inside a skill directory after the user explicitly asks for deletion.",
                     requiredParameters = listOf(
-                        ToolParameterDescriptor("skill_id", "The skill id", ToolParameterType.String),
-                        ToolParameterDescriptor("path", "Forward-slash relative reference path", ToolParameterType.String)
+                        ToolParameterDescriptor("skill_id", "The skill name", ToolParameterType.String),
+                        ToolParameterDescriptor("path", "Forward-slash relative resource path", ToolParameterType.String)
                     )
                 )
             )
             alfredTools.add(
                 ToolDescriptor(
                     name = MOVE_SKILL_REFERENCE_TOOL,
-                    description = "Move an existing Markdown or text reference file within a skill after the user explicitly asks.",
+                    description = "Move an existing bundled resource file within a skill directory after the user explicitly asks.",
                     requiredParameters = listOf(
-                        ToolParameterDescriptor("skill_id", "The skill id", ToolParameterType.String),
-                        ToolParameterDescriptor("from_path", "Current relative reference path", ToolParameterType.String),
-                        ToolParameterDescriptor("to_path", "Destination relative reference path", ToolParameterType.String)
+                        ToolParameterDescriptor("skill_id", "The skill name", ToolParameterType.String),
+                        ToolParameterDescriptor("from_path", "Current relative resource path", ToolParameterType.String),
+                        ToolParameterDescriptor("to_path", "Destination relative resource path", ToolParameterType.String)
                     )
                 )
             )
         }
 
-        if (skillsAvailable && skillClient != null) {
+        if (skills.isNotEmpty() && skillClient != null) {
+            val skillNames = skills.map { it.name }.distinct().toTypedArray()
+            val skillNameEnum = ToolParameterType.Enum(skillNames)
             alfredTools.add(
                 ToolDescriptor(
                     name = READ_SKILL_TOOL,
-                    description = "Read the complete SKILL.md instructions for an available skill before applying it.",
+                    description = "Activate an available skill to read its full instructions and bundled resource listing before applying it.",
                     requiredParameters = listOf(
                         ToolParameterDescriptor(
                             name = "skill_id",
-                            description = "The skill id from the available skills catalog",
-                            type = ToolParameterType.String
+                            description = "The skill name from <available_skills>",
+                            type = skillNameEnum
                         )
                     )
                 )
@@ -744,16 +805,16 @@ class OpenRouterChatEngine(
             alfredTools.add(
                 ToolDescriptor(
                     name = READ_SKILL_REFERENCE_TOOL,
-                    description = "Read a Markdown or text reference within a previously selected skill directory.",
+                    description = "Read a bundled text resource (e.g. under references/, assets/, or scripts/) within a skill directory.",
                     requiredParameters = listOf(
                         ToolParameterDescriptor(
                             name = "skill_id",
-                            description = "The skill id from the available skills catalog",
-                            type = ToolParameterType.String
+                            description = "The skill name from <available_skills>",
+                            type = skillNameEnum
                         ),
                         ToolParameterDescriptor(
                             name = "path",
-                            description = "Forward-slash relative path named by the skill instructions",
+                            description = "Forward-slash relative path named by the skill instructions or <skill_resources>",
                             type = ToolParameterType.String
                         )
                     )
@@ -1232,12 +1293,34 @@ class OpenRouterChatEngine(
             CREATE_SKILL_TOOL -> {
                 val request = extractSkillCreateRequest(arguments)
                 if (request == null) {
-                    "Skill create failed: missing required 'skill_id', 'description', or 'instructions' argument."
+                    "Skill create failed: missing or invalid 'skill_id', 'description', 'instructions', or optional frontmatter fields."
                 } else {
-                    skillClient?.createSkill(request.skillId, request.description, request.instructions)?.fold(
+                    skillClient?.createSkill(
+                        request.skillId,
+                        request.description,
+                        request.instructions,
+                        request.options
+                    )?.fold(
                         onSuccess = { it },
                         onFailure = { "Skill create failed: ${it.message}" }
                     ) ?: "Skill create failed: skill support is not configured."
+                }
+            }
+
+            UPDATE_SKILL_TOOL -> {
+                val request = extractSkillCreateRequest(arguments)
+                if (request == null) {
+                    "Skill update failed: missing or invalid 'skill_id', 'description', 'instructions', or optional frontmatter fields."
+                } else {
+                    skillClient?.updateSkill(
+                        request.skillId,
+                        request.description,
+                        request.instructions,
+                        request.options
+                    )?.fold(
+                        onSuccess = { it },
+                        onFailure = { "Skill update failed: ${it.message}" }
+                    ) ?: "Skill update failed: skill support is not configured."
                 }
             }
 
@@ -1310,22 +1393,25 @@ class OpenRouterChatEngine(
         }
     }
 
-    internal fun formatSkillsCatalog(skills: List<SkillSummary>): String = buildString {
-        appendLine("Available skills:")
-        skills.forEach { skill ->
-            appendLine("- ${skill.id}: ${skill.description}")
-        }
-        appendLine()
-        append("When a request clearly matches a skill, call $READ_SKILL_TOOL before answering. ")
-        append("Read only references named by those instructions with $READ_SKILL_REFERENCE_TOOL. ")
-        append("Use $CREATE_SKILL_TOOL, $RENAME_SKILL_TOOL, $WRITE_SKILL_REFERENCE_TOOL, $DELETE_SKILL_REFERENCE_TOOL, or $MOVE_SKILL_REFERENCE_TOOL only when the user asks to manage skill files.")
-    }.trim()
+    internal fun formatSkillsCatalog(skills: List<SkillSummary>): String =
+        AgentSkillSpec.formatSkillsCatalog(
+            skills = skills,
+            readSkillTool = READ_SKILL_TOOL,
+            readReferenceTool = READ_SKILL_REFERENCE_TOOL,
+            managementTools = listOf(
+                CREATE_SKILL_TOOL,
+                UPDATE_SKILL_TOOL,
+                RENAME_SKILL_TOOL,
+                WRITE_SKILL_REFERENCE_TOOL,
+                DELETE_SKILL_REFERENCE_TOOL,
+                MOVE_SKILL_REFERENCE_TOOL
+            )
+        )
 
     internal fun extractSkillId(argumentsJson: String): String? {
         return try {
-            objectMapper.readTree(argumentsJson)
-                .path("skill_id")
-                .asText(null)
+            val node = objectMapper.readTree(argumentsJson)
+            (node.path("skill_id").asText(null) ?: node.path("name").asText(null))
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
         } catch (_: Exception) {
@@ -1334,7 +1420,12 @@ class OpenRouterChatEngine(
     }
 
     data class SkillReferenceRequest(val skillId: String, val path: String)
-    data class SkillCreateRequest(val skillId: String, val description: String, val instructions: String)
+    data class SkillCreateRequest(
+        val skillId: String,
+        val description: String,
+        val instructions: String,
+        val options: SkillSpecOptions = SkillSpecOptions()
+    )
     data class SkillRenameRequest(val fromSkillId: String, val toSkillId: String)
     data class SkillReferenceWriteRequest(val skillId: String, val path: String, val content: String)
     data class SkillReferenceMoveRequest(val skillId: String, val fromPath: String, val toPath: String)
@@ -1342,7 +1433,9 @@ class OpenRouterChatEngine(
     internal fun extractSkillReferenceRequest(argumentsJson: String): SkillReferenceRequest? {
         return try {
             val node = objectMapper.readTree(argumentsJson)
-            val skillId = node.path("skill_id").asText(null)?.trim()?.takeIf { it.isNotEmpty() }
+            val skillId = (node.path("skill_id").asText(null) ?: node.path("name").asText(null))
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
                 ?: return null
             val path = node.path("path").asText(null)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: return null
@@ -1355,15 +1448,65 @@ class OpenRouterChatEngine(
     internal fun extractSkillCreateRequest(argumentsJson: String): SkillCreateRequest? {
         return try {
             val node = objectMapper.readTree(argumentsJson)
-            val skillId = node.path("skill_id").asText(null)?.trim()?.takeIf { it.isNotEmpty() }
+            val skillId = (node.path("skill_id").asText(null) ?: node.path("name").asText(null))
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
                 ?: return null
             val description = node.path("description").asText(null)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: return null
             val instructions = node.path("instructions").asText(null) ?: return null
-            SkillCreateRequest(skillId, description, instructions)
+            val license = node.get("license")?.takeIf { !it.isNull }?.let {
+                if (!it.isTextual) return null
+                it.asText().trim().takeIf { value -> value.isNotEmpty() } ?: return null
+            }
+            val compatibility = node.get("compatibility")?.takeIf { !it.isNull }?.let {
+                if (!it.isTextual) return null
+                it.asText().trim().takeIf { value -> value.isNotEmpty() } ?: return null
+            }
+            val allowedToolsNode = node.get("allowed_tools") ?: node.get("allowed-tools")
+            val allowedTools = allowedToolsNode?.takeIf { !it.isNull }?.let {
+                if (!it.isTextual) return null
+                it.asText().trim().takeIf { value -> value.isNotEmpty() } ?: return null
+            }
+            val metadata = extractSkillMetadata(node.get("metadata")) ?: return null
+            SkillCreateRequest(
+                skillId = skillId,
+                description = description,
+                instructions = instructions,
+                options = SkillSpecOptions(
+                    license = license,
+                    compatibility = compatibility,
+                    metadata = metadata,
+                    allowedTools = allowedTools
+                )
+            )
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun extractSkillMetadata(node: com.fasterxml.jackson.databind.JsonNode?): Map<String, String>? {
+        if (node == null || node.isNull) return emptyMap()
+        val objectNode = when {
+            node.isObject -> node
+            node.isTextual -> {
+                val raw = node.asText().trim()
+                if (raw.isEmpty()) return emptyMap()
+                val parsed = objectMapper.readTree(raw)
+                if (!parsed.isObject) return null
+                parsed
+            }
+            else -> return null
+        }
+        val result = linkedMapOf<String, String>()
+        val fields = objectNode.fields()
+        while (fields.hasNext()) {
+            val (key, value) = fields.next()
+            val trimmedKey = key.trim()
+            if (trimmedKey.isEmpty() || !value.isTextual) return null
+            result[trimmedKey] = value.asText()
+        }
+        return result
     }
 
     internal fun extractSkillRenameRequest(argumentsJson: String): SkillRenameRequest? {
@@ -1690,10 +1833,12 @@ class OpenRouterChatEngine(
         const val READ_SKILL_TOOL = "ReadSkillTool"
         const val READ_SKILL_REFERENCE_TOOL = "ReadSkillReferenceTool"
         const val CREATE_SKILL_TOOL = "CreateSkillTool"
+        const val UPDATE_SKILL_TOOL = "UpdateSkillTool"
         const val RENAME_SKILL_TOOL = "RenameSkillTool"
         const val WRITE_SKILL_REFERENCE_TOOL = "WriteSkillReferenceTool"
         const val DELETE_SKILL_REFERENCE_TOOL = "DeleteSkillReferenceTool"
         const val MOVE_SKILL_REFERENCE_TOOL = "MoveSkillReferenceTool"
+        private val SKILL_MUTATING_TOOLS = setOf(CREATE_SKILL_TOOL, UPDATE_SKILL_TOOL, RENAME_SKILL_TOOL)
     }
 }
 

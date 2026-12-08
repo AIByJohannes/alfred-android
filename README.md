@@ -43,7 +43,7 @@ Remote tool-enabled chats can ask one structured clarification at a time through
 
 ## Agent Skills
 
-Alfred discovers documentation skills from the same user-selected storage location. Add each skill under `Alfred/skills/<skill-id>/SKILL.md`:
+Alfred implements the [agentskills.io](https://agentskills.io/specification) format under the user-selected storage location. Add each skill under `Alfred/skills/<skill-name>/SKILL.md`:
 
 ```text
 Alfred/
@@ -52,11 +52,15 @@ Alfred/
       SKILL.md
       references/
         checklist.md
+      assets/
+        agenda.json
+      scripts/
+        extract.py
 ```
 
-Each `SKILL.md` must start with YAML frontmatter containing a lowercase, hyphenated `name` that matches its folder and a non-empty `description`. Alfred adds only this catalog metadata to the prompt, then loads matching instructions and referenced `.md` or `.txt` files on demand. Skill files are rescanned at the start of every chat turn, so external edits apply without restarting the app.
+Each `SKILL.md` starts with YAML frontmatter containing required `name` (1–64 lowercase Unicode letters, digits, and single hyphens matching its folder) and `description` (1–1024 chars), plus optional `license`, `compatibility` (1–500 chars), `metadata` (string-to-string map), and `allowed-tools` fields. Discovery follows the agentskills.io client guide: Alfred loads only `<available_skills>` catalog metadata into the prompt, recovers common malformed YAML (such as unquoted colons) and minor name mismatches leniently when reading external skills, and skips entries with missing descriptions or `disable-model-invocation: true`. Activating a skill returns `<skill_content>` with a `<skill_resources>` listing so bundled text files in `references/`, `assets/`, and `scripts/` load on demand without eager reading. Skill files are rescanned at the start of every chat turn (and after mid-turn skill mutations), so external edits apply without restarting the app.
 
-Chats can also manage skills through Alfred tools: create a new skill, rename an existing skill, and write `.md` or `.txt` reference files inside a skill directory. Renaming preserves bundled files and updates the `name` frontmatter in `SKILL.md`. Scripts, binary assets, remote downloads, and paths outside the skill directory are not supported.
+Chats can also manage skills through Alfred tools with strict spec validation: create (`CreateSkillTool`), update (`UpdateSkillTool`), or rename (`RenameSkillTool`) a skill, and write, move, or delete UTF-8 text resource files inside a skill directory (scripts must live under `scripts/`, not at the skill root). Renaming preserves bundled files and updates only the top-level `name` frontmatter in `SKILL.md`. Script execution, binary assets, remote downloads, and paths outside the skill directory are not supported.
 
 ## LLM Evals
 
