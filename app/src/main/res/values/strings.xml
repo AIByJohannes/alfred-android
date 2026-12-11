@@ -102,6 +102,12 @@
     <string name="notifications_daily_time">Daily reminder time</string>
     <string name="notifications_time_picker_title">Daily reminder time</string>
     <string name="notifications_permission_denied">Notification permission was not granted</string>
+    <string name="session_notification_channel_name">Active Session</string>
+    <string name="session_notification_channel_description">Persistent notification that keeps Alfred sessions and multi-step tasks alive while switching apps.</string>
+    <string name="session_notification_status_idle">Session active</string>
+    <string name="session_notification_status_working">Working on your request…</string>
+    <string name="session_notification_status_waiting">Waiting for your answer</string>
+    <string name="session_notification_action_exit">Exit</string>
 
     <!-- Delete Conversation -->
     <string name="delete_conversation">Delete conversation</string>

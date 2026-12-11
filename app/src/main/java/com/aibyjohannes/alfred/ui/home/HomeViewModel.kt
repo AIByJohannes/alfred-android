@@ -17,6 +17,7 @@ import com.aibyjohannes.alfred.data.local.ConversationStore
 import com.aibyjohannes.alfred.data.local.ConversationSummary
 import com.aibyjohannes.alfred.data.local.LocalGemmaModelStore
 import com.aibyjohannes.alfred.data.local.WorkspaceSummary
+import com.aibyjohannes.alfred.notifications.AlfredSessionStatus
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.collect
@@ -107,6 +108,7 @@ class HomeViewModel internal constructor(
     private var conversationStore: ConversationStore? = null
     private var sysInfoProvider: SysInfoProvider? = null
     private var onChatActivity: (() -> Unit)? = null
+    private var onSessionStatusChanged: ((AlfredSessionStatus) -> Unit)? = null
     private var workspaceDeletionHandler: suspend (String) -> Unit = {}
     private var chatRunPowerKeeper: ChatRunPowerKeeper = NoOpChatRunPowerKeeper
     private var nextTurnMaxPasses: Int? = null
@@ -215,7 +217,8 @@ class HomeViewModel internal constructor(
         onChatActivity: (() -> Unit)? = null,
         chatRunPowerKeeper: ChatRunPowerKeeper = NoOpChatRunPowerKeeper,
         workspaceDeletionHandler: suspend (String) -> Unit = {},
-        startWithNewConversation: Boolean = false
+        startWithNewConversation: Boolean = false,
+        onSessionStatusChanged: ((AlfredSessionStatus) -> Unit)? = null
     ) {
         val previousStore = this.conversationStore
         val previousIdentity = previousStore?.storageIdentity
@@ -229,6 +232,8 @@ class HomeViewModel internal constructor(
             this.onChatActivity = onChatActivity
             this.chatRunPowerKeeper = chatRunPowerKeeper
             this.workspaceDeletionHandler = workspaceDeletionHandler
+            this.onSessionStatusChanged = onSessionStatusChanged
+            publishSessionStatus()
             checkApiKey()
             return
         }
@@ -272,6 +277,8 @@ class HomeViewModel internal constructor(
         this.onChatActivity = onChatActivity
         this.chatRunPowerKeeper = chatRunPowerKeeper
         this.workspaceDeletionHandler = workspaceDeletionHandler
+        this.onSessionStatusChanged = onSessionStatusChanged
+        publishSessionStatus()
         checkApiKey()
         pendingConversationOperations++
         _isConversationLoading.value = true
@@ -424,7 +431,7 @@ class HomeViewModel internal constructor(
         if (currentQuestion(id) == null || !deferred.complete(answer)) return
         pendingQuestionDeferred = null
         pendingQuestionId = null
-        _pendingUserQuestion.value = null
+        setPendingUserQuestion(null)
     }
 
     fun sendMessage(userInput: String, requestInput: String = userInput) {
@@ -465,7 +472,7 @@ class HomeViewModel internal constructor(
             )
         )
 
-        _isLoading.value = true
+        setLoading(true)
         runPowerKeeper.acquire()
 
         val sysInfo = sysInfoProvider?.buildSysInfo()
@@ -488,7 +495,7 @@ class HomeViewModel internal constructor(
                 val id = nextUserQuestionId++
                 pendingQuestionDeferred = deferred
                 pendingQuestionId = id
-                _pendingUserQuestion.value = UiUserQuestion(id, request)
+                setPendingUserQuestion(UiUserQuestion(id, request))
                 releasePower()
                 id to deferred
             }
@@ -509,7 +516,7 @@ class HomeViewModel internal constructor(
                         pendingQuestionDeferred = null
                         if (pendingQuestionId == interaction.first) pendingQuestionId = null
                         if (_pendingUserQuestion.value?.id == interaction.first) {
-                            _pendingUserQuestion.value = null
+                            setPendingUserQuestion(null)
                         }
                     }
                 }
@@ -780,7 +787,7 @@ class HomeViewModel internal constructor(
                 withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
                     releasePower()
                     if (generation == historyGeneration && chatJob === job) {
-                        _isLoading.value = false
+                        setLoading(false)
                         chatJob = null
                     }
                 }
@@ -792,7 +799,7 @@ class HomeViewModel internal constructor(
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 releasePower()
                 if (generation == historyGeneration && chatJob === job) {
-                    _isLoading.value = false
+                    setLoading(false)
                     chatJob = null
                 }
             }
@@ -1308,6 +1315,30 @@ class HomeViewModel internal constructor(
             history = promptHistory,
             nextMessageId = (storedMessages.maxOfOrNull { it.id } ?: 0L) + 1L
         )
+    }
+
+    private fun setLoading(loading: Boolean) {
+        _isLoading.value = loading
+        publishSessionStatus()
+    }
+
+    private fun setPendingUserQuestion(question: UiUserQuestion?) {
+        _pendingUserQuestion.value = question
+        publishSessionStatus()
+    }
+
+    private fun publishSessionStatus() {
+        val status = when {
+            _pendingUserQuestion.value != null -> AlfredSessionStatus.WAITING_FOR_ANSWER
+            _isLoading.value == true -> AlfredSessionStatus.WORKING
+            else -> AlfredSessionStatus.IDLE
+        }
+        onSessionStatusChanged?.invoke(status)
+    }
+
+    override fun onCleared() {
+        onSessionStatusChanged?.invoke(AlfredSessionStatus.IDLE)
+        super.onCleared()
     }
 
     private fun nextId(): Long = nextMessageId++

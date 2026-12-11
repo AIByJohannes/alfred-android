@@ -54,10 +54,13 @@ import android.view.ViewConfiguration
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.aibyjohannes.alfred.data.SysInfoProvider
+import com.aibyjohannes.alfred.notifications.AlfredSessionController
+import com.aibyjohannes.alfred.notifications.AlfredSessionService
 import com.aibyjohannes.alfred.notifications.NotificationScheduler
 import com.aibyjohannes.alfred.notifications.AndroidReminderClient
 import com.aibyjohannes.alfred.core.notion.NotionOAuthClient
 import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
@@ -83,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     private var drawerSwipeTracking = false
     private var drawerSwipeTouchSlop = 0
     private var drawerSwipeMinDistance = 0f
+    private var isExitingSession = false
 
     private val chatHistoryFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri == null) {
@@ -98,8 +102,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val startupLocationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-        // SysInfoProvider automatically checks and handles permission dynamically.
+    private val startupPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        // SysInfoProvider checks location dynamically; refresh the session notification if
+        // POST_NOTIFICATIONS was just granted.
+        if (results[Manifest.permission.POST_NOTIFICATIONS] == true) {
+            ensureSessionServiceRunning()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -113,9 +123,14 @@ class MainActivity : AppCompatActivity() {
         drawerSwipeMinDistance = 48 * resources.displayMetrics.density
 
         homeViewModel = ViewModelProvider(this)[HomeViewModel::class.java]
+        lifecycleScope.launch {
+            AlfredSessionController.exitRequests.collect {
+                handleSessionExitRequested()
+            }
+        }
         if (profilePreferencesStore.isOnboardingCompleted) {
             initializeHomeViewModel()
-            startupLocationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+            requestStartupPermissionsIfNeeded()
         }
 
         NotificationScheduler.rescheduleAll(this)
@@ -279,7 +294,8 @@ class MainActivity : AppCompatActivity() {
                 startWithNewConversation = true,
                 onChatActivity = {
                     NotificationScheduler.recordChatActivity(this@MainActivity)
-                }
+                },
+                onSessionStatusChanged = AlfredSessionController::updateStatus
             )
         }
     }
@@ -432,6 +448,11 @@ class MainActivity : AppCompatActivity() {
         binding.btnNewChatLayout.alpha = if (isBusy) 0.5f else 1f
     }
 
+    override fun onStart() {
+        super.onStart()
+        ensureSessionServiceRunning()
+    }
+
     override fun onResume() {
         super.onResume()
         if (::homeViewModel.isInitialized) {
@@ -447,7 +468,39 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopDrawerConversationPlaceholderAnimation()
+        if (isFinishing && !isChangingConfigurations) {
+            AlfredSessionService.stopSession(this)
+        }
         super.onDestroy()
+    }
+
+    private fun ensureSessionServiceRunning() {
+        if (isExitingSession || isFinishing || isDestroyed) return
+        if (!::profilePreferencesStore.isInitialized || !profilePreferencesStore.isOnboardingCompleted) return
+        AlfredSessionService.startSession(this)
+    }
+
+    private fun requestStartupPermissionsIfNeeded() {
+        val missingPermissions = listOf(
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.POST_NOTIFICATIONS
+        ).filter { permission ->
+            ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missingPermissions.isNotEmpty()) {
+            startupPermissionsLauncher.launch(missingPermissions.toTypedArray())
+        }
+    }
+
+    private fun handleSessionExitRequested() {
+        if (isExitingSession) return
+        isExitingSession = true
+        if (::homeViewModel.isInitialized) {
+            homeViewModel.stopGeneration()
+        }
+        if (!isFinishing && !isDestroyed) {
+            finishAndRemoveTask()
+        }
     }
 
     private fun setupModelSelector() {
@@ -691,7 +744,8 @@ class MainActivity : AppCompatActivity() {
 
     fun onOnboardingComplete() {
         initializeHomeViewModel()
-        startupLocationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+        requestStartupPermissionsIfNeeded()
+        ensureSessionServiceRunning()
         val navController = findNavController(R.id.nav_host_fragment_content_main)
         navController.navigate(R.id.nav_home, null, onboardingCompletionNavOptions())
     }

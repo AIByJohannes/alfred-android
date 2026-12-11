@@ -20,6 +20,7 @@ import com.aibyjohannes.alfred.data.local.MemoryConversationIndex
 import com.aibyjohannes.alfred.data.local.StoredChatMessage
 import com.aibyjohannes.alfred.data.local.LocalGemmaModelStore
 import com.aibyjohannes.alfred.data.local.WorkspaceSummary
+import com.aibyjohannes.alfred.notifications.AlfredSessionStatus
 import com.fasterxml.jackson.databind.ObjectMapper
 import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
@@ -33,6 +34,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.*
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -2162,6 +2164,75 @@ class HomeViewModelTest {
         assertEquals(1, chatRunPowerKeeper.releaseCalls)
         assertTrue(!chatRunPowerKeeper.isHeld)
         assertEquals(false, viewModel.isLoading.value)
+    }
+
+    @Test
+    fun `sendMessage publishes session status transitions including askUser and completion`() = runTest {
+        val conversation = ConversationSummary("1", null, System.currentTimeMillis())
+        val statuses = mutableListOf<AlfredSessionStatus>()
+
+        every { apiKeyStore.hasApiKey() } returns true
+        coEvery { conversationStore.getOrCreateActiveConversation() } returns conversation
+        coEvery { conversationStore.loadMessages("1") } returns emptyList()
+        coEvery { conversationStore.listConversations() } returns listOf(conversation)
+        every { repository.streamMessage(any(), any(), any(), any(), any(), any()) } answers {
+            val askUserHandler = arg<AskUserHandler?>(5)
+            kotlinx.coroutines.flow.flow {
+                val answer = askUserHandler!!.askUser(
+                    AskUserRequest(
+                        question = "Proceed?",
+                        options = listOf("Yes", "No")
+                    )
+                )
+                assertEquals(AskUserAnswer.Option("Yes"), answer)
+                emit(
+                    ChatStreamEvent.Completed(
+                        ChatTurnResult(
+                            content = "Completed.",
+                            toolCalls = emptyList(),
+                            intermediateMessages = emptyList()
+                        )
+                    )
+                )
+            }
+        }
+
+        viewModel.initialize(
+            apiKeyStore = apiKeyStore,
+            repository = repository,
+            conversationStore = conversationStore,
+            onSessionStatusChanged = { statuses += it }
+        )
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(AlfredSessionStatus.IDLE), statuses)
+
+        viewModel.sendMessage("Run multi-step task")
+        testScheduler.advanceUntilIdle()
+        val pendingQuestion = viewModel.pendingUserQuestion.value
+        assertNotNull(pendingQuestion)
+        assertEquals(
+            listOf(
+                AlfredSessionStatus.IDLE,
+                AlfredSessionStatus.WORKING,
+                AlfredSessionStatus.WAITING_FOR_ANSWER
+            ),
+            statuses
+        )
+
+        viewModel.selectUserQuestionOption(pendingQuestion!!.id, "Yes")
+        viewModel.submitUserQuestion(pendingQuestion.id)
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                AlfredSessionStatus.IDLE,
+                AlfredSessionStatus.WORKING,
+                AlfredSessionStatus.WAITING_FOR_ANSWER,
+                AlfredSessionStatus.WORKING,
+                AlfredSessionStatus.IDLE
+            ),
+            statuses
+        )
     }
 
     @Test
